@@ -121,6 +121,7 @@ class NativeRuntime(unittest.IsolatedAsyncioTestCase):
 
         async def reload(name):
             self.reloads.append(name)
+            return True, None
 
         self.service = ConfigFileService(
             SimpleNamespace(plugin_manager=SimpleNamespace(reload=reload))

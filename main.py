@@ -641,23 +641,37 @@ class GiteeAIImagePlugin(Star):
                 )
                 history = []
 
-        history.append(
-            {"role": "user", "content": "Output your last task result below."}
-        )
-        history.append({"role": "assistant", "content": note})
+        user_msg = {"role": "user", "content": "Output your last task result below."}
+        assistant_msg = {"role": "assistant", "content": note}
+        history.append(user_msg)
+        history.append(assistant_msg)
 
-        try:
-            await conv_mgr.update_conversation(
-                event.unified_msg_origin,
-                getattr(conversation, "cid", None),
-                history=history,
-            )
-        except Exception as exc:
-            logger.warning(
-                "[GiteeAIImagePlugin] failed to persist plugin conversation note: %s",
-                exc,
-            )
-            return
+        cid = getattr(conversation, "cid", None)
+        add_pair = getattr(conv_mgr, "add_message_pair", None)
+        persisted = False
+        if cid and callable(add_pair) and inspect.iscoroutinefunction(add_pair):
+            try:
+                await add_pair(cid, user_msg, assistant_msg)
+                persisted = True
+            except Exception as exc:
+                logger.debug(
+                    "[GiteeAIImagePlugin] add_message_pair failed, fallback to update_conversation: %s",
+                    exc,
+                )
+
+        if not persisted:
+            try:
+                await conv_mgr.update_conversation(
+                    event.unified_msg_origin,
+                    cid,
+                    history=history,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "[GiteeAIImagePlugin] failed to persist plugin conversation note: %s",
+                    exc,
+                )
+                return
 
         try:
             conversation.history = json.dumps(history, ensure_ascii=False)
@@ -6679,6 +6693,7 @@ class GiteeAIImagePlugin(Star):
         *,
         download_headers: dict[str, str] | None = None,
         single_request_download: bool = False,
+        local_path: Path | None = None,
     ) -> None:
         vconf = self._get_feature("video")
         mode = str(vconf.get("send_mode", "auto")).strip().lower()
@@ -6692,6 +6707,23 @@ class GiteeAIImagePlugin(Star):
             vconf.get("download_timeout_seconds", 300), default=300
         )
         download_timeout = max(1, min(download_timeout, 3600))
+
+        if local_path is not None:
+            path = Path(local_path)
+            if not path.is_file():
+                raise RuntimeError(f"本地视频文件不存在: {path}")
+            try:
+                await asyncio.wait_for(
+                    event.send(event.chain_result([Video.fromFileSystem(str(path))])),
+                    timeout=float(send_timeout),
+                )
+            except Exception as e:
+                logger.warning(f"[视频] 本地文件发送失败: {type(e).__name__}: {e!r}")
+                raise RuntimeError(f"本地视频文件发送失败: {e}") from e
+            videomgr = getattr(self, "videomgr", None)
+            if videomgr is not None and hasattr(videomgr, "cleanup_old_videos"):
+                await videomgr.cleanup_old_videos()
+            return
 
         async def _send_file(url: str) -> bool:
             try:
@@ -6823,32 +6855,40 @@ class GiteeAIImagePlugin(Star):
                     candidate_result = await backend.generate_video_url(
                         prompt=prompt, image_bytes=image_bytes
                     )
-                    candidate_url = str(
-                        getattr(candidate_result, "url", candidate_result) or ""
-                    ).strip()
-                    if not candidate_url:
-                        raise RuntimeError("Provider returned empty video url")
-                    candidate_headers = getattr(
-                        candidate_result, "download_headers", None
-                    )
-                    download_headers = (
-                        dict(candidate_headers)
-                        if isinstance(candidate_headers, dict)
-                        else None
-                    )
-                    single_request_download = bool(
-                        getattr(candidate_result, "single_request_download", False)
-                    )
-                    # A provider is only considered successful after the media
-                    # has actually been downloaded/sent. This lets the chain
-                    # recover when task creation succeeds but content delivery
-                    # fails (the original 3365 failure mode).
-                    await self._send_video_result(
-                        event,
-                        candidate_url,
-                        download_headers=download_headers,
-                        single_request_download=single_request_download,
-                    )
+                    candidate_local_path = getattr(candidate_result, "local_path", None)
+                    if candidate_local_path:
+                        await self._send_video_result(
+                            event,
+                            "",
+                            local_path=Path(candidate_local_path),
+                        )
+                    else:
+                        candidate_url = str(
+                            getattr(candidate_result, "url", candidate_result) or ""
+                        ).strip()
+                        if not candidate_url:
+                            raise RuntimeError("Provider returned empty video url")
+                        candidate_headers = getattr(
+                            candidate_result, "download_headers", None
+                        )
+                        download_headers = (
+                            dict(candidate_headers)
+                            if isinstance(candidate_headers, dict)
+                            else None
+                        )
+                        single_request_download = bool(
+                            getattr(candidate_result, "single_request_download", False)
+                        )
+                        # A provider is only considered successful after the media
+                        # has actually been downloaded/sent. This lets the chain
+                        # recover when task creation succeeds but content delivery
+                        # fails (the original 3365 failure mode).
+                        await self._send_video_result(
+                            event,
+                            candidate_url,
+                            download_headers=download_headers,
+                            single_request_download=single_request_download,
+                        )
                     used_pid = pid
                     break
                 except Exception as e:

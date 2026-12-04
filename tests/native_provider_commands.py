@@ -77,17 +77,21 @@ async def check():
     star_map[main.__name__] = StarMetadata(
         name=ROOT.name, activated=True, star_cls=plugin
     )
+    stage_cfg = {
+        "wake_prefix": ["."],
+        "admins_id": [],
+        "platform_settings": {},
+        "plugin_set": ["*"],
+    }
     stage = WakingCheckStage()
     await stage.initialize(
         SimpleNamespace(
             db_helper=None,
             astrbot_config_id="native-test",
-            astrbot_config={
-                "wake_prefix": ["."],
-                "admins_id": [],
-                "platform_settings": {},
-                "plugin_set": ["*"],
-            },
+            astrbot_config=stage_cfg,
+            plugin_manager=SimpleNamespace(
+                context=SimpleNamespace(get_config=lambda **kw: stage_cfg)
+            ),
         )
     )
     count = 0
