@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import inspect
 import io
 import re
 import time
 from pathlib import Path
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from astrbot.api import logger
 
@@ -185,6 +186,10 @@ def _build_collage(images: list[bytes]) -> bytes:
     out = io.BytesIO()
     canvas.save(out, format="JPEG", quality=90)
     return out.getvalue()
+
+
+class _NonRetryableAsyncPollError(RuntimeError):
+    """Terminal 4xx polling error that should not be retried."""
 
 
 class OpenAICompatBackend:
@@ -433,30 +438,111 @@ class OpenAICompatBackend:
         self._clients[key] = client
         return client
 
-    async def _save_images_response(self, resp: ImagesResponse) -> Path:
-        resp = await _resolve_awaitable(resp)
+    def _resolve_endpoint_url(self, path_or_url: str) -> str:
+        raw = str(path_or_url or "").strip()
+        if not raw:
+            return ""
+        if raw.startswith(("http://", "https://")):
+            return raw
+        base_parts = urlsplit(self.base_url)
+        if not (base_parts.scheme and base_parts.netloc):
+            return raw
+        origin = f"{base_parts.scheme}://{base_parts.netloc}"
+        base_path = (base_parts.path or "").rstrip("/")
+        prefix = base_path[:-3].rstrip("/") if base_path.lower().endswith("/v1") else base_path
+        if raw.startswith("/"):
+            if prefix and not raw.startswith(prefix + "/"):
+                return f"{origin}{prefix}{raw}"
+            return f"{origin}{raw}"
+        return urljoin(f"{self.base_url.rstrip('/')}/", raw)
 
-        if isinstance(resp, dict):
-            data = await _resolve_awaitable(resp.get("data"))
-        else:
-            data = await _resolve_awaitable(getattr(resp, "data", None))
+    def _is_same_origin(self, url: str) -> bool:
+        a = urlsplit(self.base_url)
+        b = urlsplit(url)
+        return bool(
+            a.scheme
+            and a.netloc
+            and a.scheme.lower() == b.scheme.lower()
+            and a.netloc.lower() == b.netloc.lower()
+        )
 
-        if data is None:
+    def _build_async_task_http_client(self):
+        import httpx
+
+        read_timeout = max(30.0, min(float(self.timeout or 600), 120.0))
+        timeout = httpx.Timeout(
+            connect=15.0,
+            read=read_timeout,
+            write=30.0,
+            pool=15.0,
+        )
+        base_kwargs = {"timeout": timeout, "follow_redirects": True}
+        if not self.proxy_url:
+            return httpx.AsyncClient(**base_kwargs)
+        for proxy_key in ("proxy", "proxies"):
             try:
-                model_dump = getattr(resp, "model_dump", None)
-                dumped = (
-                    await _resolve_awaitable(model_dump())
-                    if callable(model_dump)
-                    else None
-                )
-            except Exception:
-                dumped = None
-            if isinstance(dumped, dict):
-                data = dumped.get("data")
+                return httpx.AsyncClient(**base_kwargs, **{proxy_key: self.proxy_url})
+            except TypeError:
+                continue
+        return httpx.AsyncClient(**base_kwargs)
 
-        if not data:
-            raise RuntimeError("未返回图片数据")
+    @staticmethod
+    async def _extract_response_dict(resp: object) -> dict | None:
+        if isinstance(resp, dict):
+            return resp
+        for method_name in ("to_dict", "model_dump"):
+            fn = getattr(resp, method_name, None)
+            if callable(fn):
+                try:
+                    dumped = await _resolve_awaitable(fn())
+                    if isinstance(dumped, dict):
+                        return dumped
+                except Exception:
+                    pass
+        extra = getattr(resp, "model_extra", None)
+        if isinstance(extra, dict) and extra:
+            out = dict(extra)
+            for attr in ("data", "object", "id", "task_id", "status", "assets"):
+                if attr not in out and hasattr(resp, attr):
+                    out[attr] = getattr(resp, attr)
+            return out
+        return None
 
+    @staticmethod
+    def _is_async_image_task(payload: dict | None) -> bool:
+        if not isinstance(payload, dict):
+            return False
+        obj = str(payload.get("object") or "").strip().lower()
+        if obj == "image.task":
+            return True
+        exec_mode = str(payload.get("execution_mode") or "").strip().lower()
+        has_task_id = bool(
+            str(payload.get("task_id") or payload.get("id") or "").strip()
+        )
+        has_poll_link = any(
+            str(payload.get(k) or "").strip()
+            for k in ("status_url", "poll_url", "result_url")
+        )
+        if exec_mode == "async" and (has_task_id or has_poll_link):
+            return True
+        status = str(
+            payload.get("status") or payload.get("task_status") or ""
+        ).strip().lower()
+        return has_poll_link and has_task_id and bool(status)
+
+    @staticmethod
+    def _extract_task_error(payload: dict) -> str:
+        for key in ("safe_error", "error", "message", "error_code"):
+            val = payload.get(key)
+            if isinstance(val, dict):
+                detail = val.get("message") or val.get("error") or val.get("code")
+                if detail:
+                    return str(detail).strip()
+            elif val:
+                return str(val).strip()
+        return "unknown error"
+
+    async def _save_data_items(self, data: object) -> Path:
         if isinstance(data, list):
             items = data
         else:
@@ -464,6 +550,9 @@ class OpenAICompatBackend:
                 items = list(data)
             except TypeError:
                 items = [data]
+
+        if not items:
+            raise RuntimeError("未返回图片数据")
 
         img = await _resolve_awaitable(items[0])
         if isinstance(img, dict):
@@ -482,6 +571,276 @@ class OpenAICompatBackend:
                 str(b64_json), output_format=self.output_format
             )
         raise RuntimeError("返回数据不包含图片")
+
+    async def _save_async_assets(
+        self,
+        assets: list,
+        *,
+        api_key: str | None,
+        http_client,
+    ) -> Path:
+        last_exc: Exception | None = None
+        for asset in assets:
+            if not isinstance(asset, dict):
+                continue
+
+            b64_val = asset.get("b64_json") or asset.get("base64")
+            if b64_val:
+                return await self.imgr.save_base64_image(
+                    str(b64_val), output_format=self.output_format
+                )
+
+            candidates: list[tuple[str, bool]] = []
+            seen_urls: set[str] = set()
+
+            def _add_candidate(raw_url: object, prefer_auth: bool) -> None:
+                resolved = self._resolve_endpoint_url(str(raw_url or ""))
+                if not resolved or resolved in seen_urls:
+                    return
+                seen_urls.add(resolved)
+                use_auth = bool(
+                    prefer_auth and api_key and self._is_same_origin(resolved)
+                )
+                candidates.append((resolved, use_auth))
+
+            if asset.get("signed_url"):
+                _add_candidate(asset.get("signed_url"), False)
+            raw_url = str(asset.get("url") or "").strip()
+            if raw_url and (asset.get("url_requires_auth") or raw_url.startswith("/")):
+                _add_candidate(raw_url, True)
+            if asset.get("download_url"):
+                _add_candidate(asset.get("download_url"), True)
+            if raw_url:
+                _add_candidate(raw_url, bool(asset.get("url_requires_auth")))
+
+            for target_url, use_auth in candidates:
+                try:
+                    if use_auth:
+                        resp = await http_client.get(
+                            target_url,
+                            headers={"Authorization": f"Bearer {api_key}"},
+                        )
+                        if resp.status_code >= 400:
+                            raise RuntimeError(
+                                f"HTTP {resp.status_code}: {resp.text[:200]}"
+                            )
+                        content = resp.content
+                        ct = str(resp.headers.get("content-type") or "").lower()
+                        if not content or any(
+                            bad in ct for bad in ("text/html", "application/json", "text/plain")
+                        ):
+                            raise RuntimeError(
+                                f"unexpected asset response (content-type={ct or 'unknown'}, bytes={len(content)})"
+                            )
+                        return await self.imgr.save_image(
+                            content, output_format=self.output_format
+                        )
+                    return await self.imgr.download_image(
+                        target_url, output_format=self.output_format
+                    )
+                except Exception as exc:
+                    last_exc = exc
+                    logger.warning(
+                        "[OpenAICompat][async_task] 下载结果图失败，尝试下一候选: %s",
+                        exc,
+                    )
+
+        if last_exc is not None:
+            raise RuntimeError(f"异步图片任务结果下载失败: {last_exc}") from last_exc
+        raise RuntimeError("异步图片任务成功但未返回可用图片资源")
+
+    async def _poll_and_save_async_task(
+        self,
+        initial_payload: dict,
+        *,
+        api_key: str | None,
+    ) -> Path:
+        task_id = str(
+            initial_payload.get("task_id") or initial_payload.get("id") or ""
+        ).strip()
+        poll_raw = (
+            initial_payload.get("status_url")
+            or initial_payload.get("poll_url")
+            or initial_payload.get("result_url")
+            or (f"/v1/images/tasks/{task_id}" if task_id else "")
+        )
+        result_raw = (
+            initial_payload.get("result_url")
+            or initial_payload.get("poll_url")
+            or (f"/v1/images/tasks/{task_id}" if task_id else "")
+        )
+        poll_url = self._resolve_endpoint_url(str(poll_raw or ""))
+        result_url = self._resolve_endpoint_url(str(result_raw or ""))
+        if not poll_url:
+            raise RuntimeError("异步图片任务缺少轮询地址")
+
+        headers: dict[str, str] = {}
+        if api_key and self._is_same_origin(poll_url):
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        success_statuses = {
+            "success",
+            "succeeded",
+            "succeed",
+            "completed",
+            "done",
+            "partial_success",
+        }
+        failure_statuses = {
+            "failed",
+            "fail",
+            "error",
+            "cancelled",
+            "canceled",
+            "expired",
+            "rejected",
+            "timeout",
+        }
+
+        poll_timeout = max(30, int(self.timeout or 600))
+        deadline = time.monotonic() + poll_timeout
+        started = time.monotonic()
+        state: dict = initial_payload
+        consecutive_errors = 0
+
+        logger.info(
+            "[OpenAICompat][async_task] 服务端切入异步任务，开始轮询: task_id=%s status=%s reason=%s",
+            task_id or "unknown",
+            state.get("status") or state.get("task_status") or "",
+            state.get("execution_mode_reason") or "",
+        )
+
+        async with self._build_async_task_http_client() as http_client:
+            while True:
+                if state.get("data"):
+                    return await self._save_data_items(state["data"])
+
+                status = str(
+                    state.get("status") or state.get("task_status") or ""
+                ).strip().lower()
+                assets = state.get("assets")
+
+                if status in failure_statuses:
+                    detail = self._extract_task_error(state)
+                    raise RuntimeError(
+                        f"异步图片任务失败 ({task_id or 'unknown'}): {detail}"
+                    )
+
+                if status in success_statuses:
+                    if isinstance(assets, list) and assets:
+                        logger.info(
+                            "[OpenAICompat][async_task] 任务完成: task_id=%s assets=%s elapsed=%.2fs",
+                            task_id or "unknown",
+                            len(assets),
+                            time.monotonic() - started,
+                        )
+                        return await self._save_async_assets(
+                            assets, api_key=api_key, http_client=http_client
+                        )
+                    if result_url and result_url != poll_url:
+                        res_headers = (
+                            {"Authorization": f"Bearer {api_key}"}
+                            if api_key and self._is_same_origin(result_url)
+                            else {}
+                        )
+                        res = await http_client.get(result_url, headers=res_headers)
+                        if res.status_code >= 400:
+                            raise RuntimeError(
+                                f"获取异步图片结果失败 HTTP {res.status_code}: {res.text[:300]}"
+                            )
+                        result_payload = res.json()
+                        if isinstance(result_payload, dict):
+                            if result_payload.get("data"):
+                                return await self._save_data_items(
+                                    result_payload["data"]
+                                )
+                            res_assets = result_payload.get("assets")
+                            if isinstance(res_assets, list) and res_assets:
+                                return await self._save_async_assets(
+                                    res_assets,
+                                    api_key=api_key,
+                                    http_client=http_client,
+                                )
+                    raise RuntimeError(
+                        f"异步图片任务完成但未返回图片数据 ({task_id or 'unknown'})"
+                    )
+
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"异步图片任务轮询超时: task_id={task_id or 'unknown'}, timeout={poll_timeout}s"
+                    )
+
+                try:
+                    raw_ms = float(state.get("poll_after_ms") or 2000)
+                except (TypeError, ValueError):
+                    raw_ms = 2000.0
+                sleep_s = min(max(raw_ms / 1000.0, 1.0), 5.0, remaining)
+                await asyncio.sleep(sleep_s)
+
+                try:
+                    poll_resp = await http_client.get(poll_url, headers=headers)
+                    if poll_resp.status_code in {408, 429, 500, 502, 503, 504}:
+                        raise RuntimeError(
+                            f"HTTP {poll_resp.status_code}: {poll_resp.text[:200]}"
+                        )
+                    if poll_resp.status_code >= 400:
+                        raise _NonRetryableAsyncPollError(
+                            f"异步图片任务轮询失败 HTTP {poll_resp.status_code}: {poll_resp.text[:300]}"
+                        )
+                    parsed = poll_resp.json()
+                    if not isinstance(parsed, dict):
+                        raise RuntimeError(f"轮询返回非对象 JSON: {type(parsed).__name__}")
+                    state = parsed
+                    consecutive_errors = 0
+                except _NonRetryableAsyncPollError:
+                    raise
+                except Exception as exc:
+                    consecutive_errors += 1
+                    logger.warning(
+                        "[OpenAICompat][async_task] 轮询异常 (%s/5) task_id=%s: %s",
+                        consecutive_errors,
+                        task_id or "unknown",
+                        exc,
+                    )
+                    if consecutive_errors >= 5 or time.monotonic() >= deadline:
+                        raise RuntimeError(
+                            f"异步图片任务轮询失败 ({task_id or 'unknown'}): {exc}"
+                        ) from exc
+                    await asyncio.sleep(min(2.0 * consecutive_errors, 5.0))
+
+    async def _save_images_response(
+        self,
+        resp: ImagesResponse,
+        *,
+        api_key: str | None = None,
+    ) -> Path:
+        resp = await _resolve_awaitable(resp)
+
+        if isinstance(resp, dict):
+            data = await _resolve_awaitable(resp.get("data"))
+        else:
+            data = await _resolve_awaitable(getattr(resp, "data", None))
+
+        dumped: dict | None = None
+        if data is None:
+            dumped = await self._extract_response_dict(resp)
+            if isinstance(dumped, dict):
+                data = dumped.get("data")
+
+        if data:
+            return await self._save_data_items(data)
+
+        if dumped is None:
+            dumped = await self._extract_response_dict(resp)
+
+        if self._is_async_image_task(dumped):
+            return await self._poll_and_save_async_task(
+                dumped,  # type: ignore[arg-type]
+                api_key=api_key,
+            )
+
+        raise RuntimeError("未返回图片数据")
 
     async def generate(
         self,
@@ -555,7 +914,7 @@ class OpenAICompatBackend:
                 raise
 
         logger.info(f"[OpenAICompat][generate] API 响应耗时: {time.time() - t0:.2f}s")
-        out_path = await self._save_images_response(resp)
+        out_path = await self._save_images_response(resp, api_key=key)
         self._images_generate_disabled_until = 0.0
         if _looks_like_size(final_size):
             got = self._try_get_image_size(out_path)
@@ -661,7 +1020,7 @@ class OpenAICompatBackend:
                 raise
 
         logger.info(f"[OpenAICompat][edit] API 响应耗时: {time.time() - t0:.2f}s")
-        out_path = await self._save_images_response(resp)
+        out_path = await self._save_images_response(resp, api_key=key)
         self._images_edit_disabled_until = 0.0
         if _looks_like_size(final_size):
             got = self._try_get_image_size(out_path)
