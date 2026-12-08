@@ -240,10 +240,10 @@ class EditRouter:
                     )
                     store = getattr(self.imgr, "studio_store", None)
                     if store:
-                        from .studio_capture import capture_result
+                        from .studio_capture import capture_result_for_delivery
 
                         try:
-                            await capture_result(
+                            await capture_result_for_delivery(
                                 store,
                                 Path(result),
                                 prompt=prompt,

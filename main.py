@@ -228,6 +228,9 @@ class GiteeAIImagePlugin(Star):
         self.background_tasks: BackgroundImageTaskManager | None = None
         self._background_recovery_records: list[dict[str, Any]] = []
         self._background_send_gates: dict[str, asyncio.Event] = {}
+        self._active_bg_completions: dict[
+            str, dict[str, tuple[AstrMessageEvent, str, str]]
+        ] = {}
         self._background_start_task: asyncio.Task[None] | None = None
         self._background_astrbot_loaded = False
         self.studio = None
@@ -1080,6 +1083,132 @@ class GiteeAIImagePlugin(Star):
                 ]
                 req.func_tool = filtered
 
+    def _active_bg_completion_map(
+        self,
+    ) -> dict[str, dict[str, tuple[AstrMessageEvent, str, str]]]:
+        active = getattr(self, "_active_bg_completions", None)
+        if active is None:
+            active = {}
+            self._active_bg_completions = active
+        return active
+
+    def _register_active_bg_completion(
+        self,
+        umo: str,
+        token: str,
+        event: AstrMessageEvent,
+        task_id: str,
+        attempt_id: str,
+    ) -> None:
+        if not umo or not token:
+            return
+        self._active_bg_completion_map().setdefault(umo, {})[token] = (
+            event,
+            task_id,
+            attempt_id,
+        )
+
+    def _unregister_active_bg_completion(self, umo: str, token: str) -> None:
+        if not token:
+            return
+        active = self._active_bg_completion_map()
+        if umo:
+            bucket = active.get(umo)
+            if bucket is not None:
+                bucket.pop(token, None)
+                if not bucket:
+                    active.pop(umo, None)
+            return
+        for key in list(active.keys()):
+            bucket = active.get(key)
+            if bucket is not None and token in bucket:
+                bucket.pop(token, None)
+                if not bucket:
+                    active.pop(key, None)
+
+    @staticmethod
+    def _suppress_event_output(event: AstrMessageEvent) -> None:
+        clear_result = getattr(event, "clear_result", None)
+        if callable(clear_result):
+            clear_result()
+        else:
+            result = event.get_result()
+            chain = getattr(result, "chain", None) if result is not None else None
+            if isinstance(chain, list):
+                chain.clear()
+        event.stop_event()
+
+    @classmethod
+    def _request_event_agent_stop(cls, event: AstrMessageEvent) -> None:
+        cls._suppress_event_output(event)
+        set_extra = getattr(event, "set_extra", None)
+        if callable(set_extra):
+            set_extra("agent_stop_requested", True)
+        try:
+            from astrbot.core.utils.active_event_registry import active_event_registry
+        except Exception:
+            return
+        try:
+            active_event_registry.get_background_stop_signal(event).set()
+        except Exception:
+            pass
+        callbacks_map = getattr(active_event_registry, "_agent_stop_callbacks", None)
+        if not isinstance(callbacks_map, dict):
+            return
+        for callback in tuple(callbacks_map.get(event, ())):
+            try:
+                callback()
+            except Exception as exc:
+                logger.warning(
+                    "[background-image] completion agent stop callback failed: %s",
+                    BackgroundImageTaskManager.sanitize_error(exc),
+                )
+
+    async def _supersede_active_bg_completions(
+        self,
+        manager: BackgroundImageTaskManager,
+        umo: str,
+        *,
+        reason: str,
+    ) -> int:
+        if not umo:
+            return 0
+        entries = self._active_bg_completion_map().pop(umo, None)
+        if not entries:
+            return 0
+        count = 0
+        for token, (comp_event, task_id, attempt_id) in entries.items():
+            count += 1
+            self._request_event_agent_stop(comp_event)
+            try:
+                await self._silence_background_notification(
+                    manager,
+                    token=token,
+                    task_id=task_id,
+                    attempt_id=attempt_id,
+                    reason=reason,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "[background-image] failed to silence superseded completion: task=%s err=%s",
+                    task_id,
+                    BackgroundImageTaskManager.sanitize_error(exc),
+                )
+        return count
+
+    @staticmethod
+    def _is_waking_user_event(event: AstrMessageEvent) -> bool:
+        if bool(getattr(event, "is_at_or_wake_command", False)):
+            return True
+        group_id = ""
+        getter = getattr(event, "get_group_id", None)
+        if callable(getter):
+            try:
+                group_id = str(getter() or "")
+            except Exception:
+                group_id = ""
+        return not group_id
+
     @filter.event_message_type(filter.EventMessageType.ALL, priority=10)
     async def handle_background_session_commands(self, event: AstrMessageEvent) -> None:
         """Observe stop/reset/new without replacing AstrBot's command handlers.
@@ -1091,21 +1220,27 @@ class GiteeAIImagePlugin(Star):
         manager = getattr(self, "background_tasks", None)
         if manager is None or event.get_extra("_gitee_bg_completion", False):
             return
+        umo = str(event.unified_msg_origin or "")
         text = str(getattr(event, "message_str", "") or "").strip()
         match = re.match(r"^[\s/!！.。．]*(stop|reset|new)(?:\s|$)", text, re.I)
+        if match is not None or self._is_waking_user_event(event):
+            await self._supersede_active_bg_completions(
+                manager,
+                umo,
+                reason="superseded by newer user message",
+            )
         if match is None:
             return
         command = match.group(1).lower()
         if command == "stop":
             cancelled = await self._cancel_background_scope_with_notifications(
                 manager,
-                umo=str(event.unified_msg_origin or ""),
+                umo=umo,
                 sender_id=str(event.get_sender_id() or ""),
                 reason="user requested /stop",
             )
             event.set_extra("_gitee_bg_stop_cancelled", cancelled)
             return
-        umo = str(event.unified_msg_origin or "")
         gate = self._background_send_gates.get(umo)
         if gate is None or gate.is_set():
             gate = asyncio.Event()
@@ -1115,6 +1250,23 @@ class GiteeAIImagePlugin(Star):
                 name=f"background-reset-gate-{hashlib.sha256(umo.encode()).hexdigest()[:12]}",
             )
         event.set_extra("_gitee_bg_reset_candidate", command)
+
+    @filter.event_message_type(filter.EventMessageType.ALL, priority=-100000)
+    async def guard_background_completion_before_agent(
+        self, event: AstrMessageEvent
+    ) -> None:
+        """Stop superseded synthetic completions even when another plugin wakes the event."""
+
+        manager = getattr(self, "background_tasks", None)
+        if manager is None or event.get_extra("_gitee_bg_completion", False):
+            return
+        if not bool(getattr(event, "is_at_or_wake_command", False)):
+            return
+        await self._supersede_active_bg_completions(
+            manager,
+            str(event.unified_msg_origin or ""),
+            reason="superseded by newer user message",
+        )
 
     @staticmethod
     def _background_plain_digest(event: AstrMessageEvent) -> tuple[str, str]:
@@ -1128,6 +1280,50 @@ class GiteeAIImagePlugin(Star):
         digest = hashlib.sha256(plain.encode("utf-8")).hexdigest() if plain else ""
         return plain, digest
 
+    async def _verify_background_completion_claim(
+        self,
+        event: AstrMessageEvent,
+        *,
+        token: str,
+    ) -> bool:
+        manager = getattr(self, "background_tasks", None)
+        attempt_id = str(event.get_extra("_gitee_bg_notification_attempt", "") or "")
+        if manager is None or not attempt_id:
+            self._suppress_event_output(event)
+            return False
+        try:
+            claimed = await manager.mark_notification(
+                token,
+                "claimed",
+                attempt_id=attempt_id,
+            )
+        except Exception as exc:
+            logger.warning(
+                "[background-image] suppressed completion because the notification claim could not be verified: %s",
+                BackgroundImageTaskManager.sanitize_error(exc),
+            )
+            self._suppress_event_output(event)
+            return False
+        if not claimed:
+            logger.warning(
+                "[background-image] suppressed stale completion after watchdog takeover: token_hash=%s",
+                hashlib.sha256(token.encode()).hexdigest()[:12],
+            )
+            self._suppress_event_output(event)
+            return False
+        return True
+
+    @filter.on_decorating_result(priority=200000)
+    async def guard_background_completion_result(
+        self, event: AstrMessageEvent
+    ) -> None:
+        """Drop stale completion replies before splitters or other decorators send chunks."""
+
+        token = str(event.get_extra("_gitee_bg_notification_token", "") or "")
+        if not token:
+            return
+        await self._verify_background_completion_claim(event, token=token)
+
     @filter.on_decorating_result()
     async def decorate_background_task_result(self, event: AstrMessageEvent) -> None:
         """Ensure accepted events contain text and suppress empty completions.
@@ -1137,7 +1333,7 @@ class GiteeAIImagePlugin(Star):
         """
 
         manager = getattr(self, "background_tasks", None)
-        if manager is None:
+        if manager is None or event.is_stopped():
             return
         ack_task_id = str(event.get_extra("_gitee_bg_ack_task_id", "") or "")
         completion_task_id = str(event.get_extra("_gitee_bg_task_id", "") or "")
@@ -1200,32 +1396,7 @@ class GiteeAIImagePlugin(Star):
             return
 
         if token:
-            manager = getattr(self, "background_tasks", None)
-            attempt_id = str(
-                event.get_extra("_gitee_bg_notification_attempt", "") or ""
-            )
-            if manager is None or not attempt_id:
-                event.stop_event()
-                return
-            try:
-                claimed = await manager.mark_notification(
-                    token,
-                    "claimed",
-                    attempt_id=attempt_id,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "[background-image] suppressed completion because the notification claim could not be verified: %s",
-                    BackgroundImageTaskManager.sanitize_error(exc),
-                )
-                event.stop_event()
-                return
-            if not claimed:
-                logger.warning(
-                    "[background-image] suppressed stale completion after watchdog takeover: token_hash=%s",
-                    hashlib.sha256(token.encode()).hexdigest()[:12],
-                )
-                event.stop_event()
+            if not await self._verify_background_completion_claim(event, token=token):
                 return
 
         original_send = event.send
@@ -1291,6 +1462,11 @@ class GiteeAIImagePlugin(Star):
 
         token = str(event.get_extra("_gitee_bg_notification_token", "") or "")
         attempt_id = str(event.get_extra("_gitee_bg_notification_attempt", "") or "")
+        if token:
+            self._unregister_active_bg_completion(
+                str(event.unified_msg_origin or ""),
+                token,
+            )
         if token and attempt_id:
             marked = await manager.mark_notification(
                 token,
@@ -5457,6 +5633,8 @@ class GiteeAIImagePlugin(Star):
         manager: BackgroundImageTaskManager,
         task_id: str,
         token: str,
+        *,
+        umo: str = "",
     ) -> None:
         """Silently close an Agent completion that exceeds its deadline.
 
@@ -5464,6 +5642,7 @@ class GiteeAIImagePlugin(Star):
             manager: Owning durable task manager.
             task_id: Task waiting for a natural Agent completion.
             token: Notification outbox token.
+            umo: Optional unified message origin of the tracked completion event.
         """
 
         await asyncio.sleep(90)
@@ -5475,6 +5654,24 @@ class GiteeAIImagePlugin(Star):
         )
         if record is None:
             return
+        active = self._active_bg_completion_map()
+        comp_entry = None
+        if umo:
+            bucket = active.get(umo)
+            if bucket is not None:
+                comp_entry = bucket.pop(token, None)
+                if not bucket:
+                    active.pop(umo, None)
+        else:
+            for key in list(active.keys()):
+                bucket = active.get(key)
+                if bucket is not None and token in bucket:
+                    comp_entry = bucket.pop(token, None)
+                    if not bucket:
+                        active.pop(key, None)
+                    break
+        if comp_entry is not None:
+            self._request_event_agent_stop(comp_entry[0])
         await self._silence_background_notification(
             manager,
             token=token,
@@ -5595,8 +5792,16 @@ class GiteeAIImagePlugin(Star):
                     record.get("task_id"),
                 )
                 return
+            self._register_active_bg_completion(
+                target.umo,
+                token,
+                event,
+                str(record.get("task_id") or ""),
+                attempt_id,
+            )
             adapter.commit_event(event)
         except Exception as exc:
+            self._unregister_active_bg_completion(target.umo, token)
             logger.warning(
                 "[background-image] synthetic completion enqueue failed: task=%s err=%s",
                 record.get("task_id"),
@@ -5610,30 +5815,34 @@ class GiteeAIImagePlugin(Star):
                 reason="synthetic completion could not be enqueued",
             )
             return
-        manager.start_managed(
-            self._background_notification_watchdog(
-                manager,
-                str(record.get("task_id") or ""),
+        try:
+            manager.start_managed(
+                self._background_notification_watchdog(
+                    manager,
+                    str(record.get("task_id") or ""),
+                    token,
+                    umo=target.umo,
+                ),
+                name=f"background-notification-watchdog-{record.get('task_id')}",
+            )
+            completed = await manager.wait_notification_terminal(
                 token,
-            ),
-            name=f"background-notification-watchdog-{record.get('task_id')}",
-        )
-        completed = await manager.wait_notification_terminal(
-            token,
-            timeout_seconds=360,
-        )
-        if completed:
-            return
-        marked = await manager.mark_notification(
-            token,
-            "unknown",
-            attempt_id=attempt_id,
-        )
-        logger.warning(
-            "[background-image] notification turn timed out: task=%s marked_unknown=%s",
-            record.get("task_id"),
-            marked,
-        )
+                timeout_seconds=360,
+            )
+            if completed:
+                return
+            marked = await manager.mark_notification(
+                token,
+                "unknown",
+                attempt_id=attempt_id,
+            )
+            logger.warning(
+                "[background-image] notification turn timed out: task=%s marked_unknown=%s",
+                record.get("task_id"),
+                marked,
+            )
+        finally:
+            self._unregister_active_bg_completion(target.umo, token)
 
     async def _accept_background_batch(
         self,
@@ -5872,6 +6081,11 @@ class GiteeAIImagePlugin(Star):
         job: PreparedImageJob,
         child_limit: asyncio.Semaphore,
         generated: dict[str, tuple[Path, dict[str, Any]]],
+        *,
+        ready_queue: asyncio.Queue[
+            tuple[dict[str, Any], Path, dict[str, Any]] | None
+        ]
+        | None = None,
     ) -> None:
         """Generate one batch child through the shared fair scheduler.
 
@@ -5882,6 +6096,8 @@ class GiteeAIImagePlugin(Star):
             job: Prepared child provider input.
             child_limit: Per-parent concurrency limit.
             generated: In-process successful image results by item ID.
+            ready_queue: Optional streaming queue that delivers each ready image
+                as soon as generation finishes instead of waiting for slower siblings.
         """
 
         item_id = str(item["item_id"])
@@ -5910,6 +6126,9 @@ class GiteeAIImagePlugin(Star):
                     "delivery_state": "not_started",
                 },
             )
+            if ready_queue is not None:
+                image_path, task_meta = result
+                await ready_queue.put((item, image_path, task_meta))
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -5933,7 +6152,7 @@ class GiteeAIImagePlugin(Star):
         *,
         reference_receipt=None,
     ) -> None:
-        """Plan, fairly generate, and sequentially deliver one image batch.
+        """Plan, fairly generate, and stream-deliver one image batch.
 
         Args:
             manager: Owning task manager.
@@ -5943,6 +6162,7 @@ class GiteeAIImagePlugin(Star):
         """
 
         child_tasks: list[asyncio.Task[Any]] = []
+        delivery_task: asyncio.Task[Any] | None = None
         try:
             note, state = await manager.run_planner(
                 lambda: self._describe_spooled_objects(manager, job, target.umo)
@@ -6080,6 +6300,116 @@ class GiteeAIImagePlugin(Star):
                 },
             )
             generated: dict[str, tuple[Path, dict[str, Any]]] = {}
+            ready_queue: asyncio.Queue[
+                tuple[dict[str, Any], Path, dict[str, Any]] | None
+            ] = asyncio.Queue()
+            ack_waited = False
+
+            async def deliver_ready_items() -> None:
+                nonlocal ack_waited
+                while True:
+                    ready = await ready_queue.get()
+                    if ready is None:
+                        break
+                    item, image_path, task_meta = ready
+                    if not ack_waited:
+                        await self._wait_for_background_ack(manager, task_id)
+                        ack_waited = True
+                    if manager.is_cancelled(task_id):
+                        raise asyncio.CancelledError
+                    item_id = str(item["item_id"])
+                    await self._wait_background_send_gate(target.umo)
+                    if manager.is_cancelled(task_id):
+                        raise asyncio.CancelledError
+                    send_attempt_id = manager.new_task_id("send")
+                    await manager.update_item(
+                        task_id,
+                        item_id,
+                        {
+                            "state": "sending",
+                            "send_attempt_id": send_attempt_id,
+                            "delivery_state": "attempting",
+                        },
+                    )
+                    await manager.record_receipt(
+                        task_id,
+                        send_attempt_id=send_attempt_id,
+                        item_id=item_id,
+                        kind="image",
+                        delivery_state="attempting",
+                        transport=target.platform_name,
+                    )
+                    try:
+                        delivery_event = await self._send_background_image_once(
+                            target,
+                            image_path,
+                        )
+                    except Exception as exc:
+                        unknown = self._is_unknown_delivery_error(exc)
+                        await manager.record_receipt(
+                            task_id,
+                            send_attempt_id=send_attempt_id,
+                            item_id=item_id,
+                            kind="image",
+                            delivery_state="unknown" if unknown else "not_started",
+                            transport=target.platform_name,
+                            response_digest=hashlib.sha256(str(exc).encode()).hexdigest(),
+                        )
+                        await manager.update_item(
+                            task_id,
+                            item_id,
+                            {
+                                "state": "unknown" if unknown else "failed",
+                                "image_generated": True,
+                                "image_sent": False,
+                                "delivery_state": "unknown"
+                                if unknown
+                                else "not_started",
+                                "error_code": "delivery_unknown"
+                                if unknown
+                                else "delivery_failed",
+                                "error_message": manager.sanitize_error(exc),
+                            },
+                            release_if_terminal=True,
+                        )
+                        continue
+                    await manager.record_receipt(
+                        task_id,
+                        send_attempt_id=send_attempt_id,
+                        item_id=item_id,
+                        kind="image",
+                        delivery_state="confirmed",
+                        transport=target.platform_name,
+                        response_digest=hashlib.sha256(
+                            str(image_path).encode()
+                        ).hexdigest(),
+                    )
+                    await self._publish_context_result(
+                        delivery_event,
+                        image_path,
+                        task_meta,
+                        receipt=reference_receipt,
+                        task_id=item_id,
+                    )
+                    self._remember_last_image(delivery_event, image_path)
+                    await self._save_last_image_task_meta(delivery_event, task_meta)
+                    await manager.update_item(
+                        task_id,
+                        item_id,
+                        {
+                            "task_meta": task_meta,
+                            "state": "completed",
+                            "image_generated": True,
+                            "image_sent": True,
+                            "delivery_state": "confirmed",
+                        },
+                        release_if_terminal=True,
+                    )
+
+            delivery_task = manager.start_managed(
+                deliver_ready_items(),
+                name=f"background-batch-delivery-{task_id}",
+            )
             child_limit = asyncio.Semaphore(
                 self._get_batch_concurrency_for_mode(job.mode)
             )
@@ -6093,107 +6423,17 @@ class GiteeAIImagePlugin(Star):
                             child_job,
                             child_limit,
                             generated,
+                            ready_queue=ready_queue,
                         ),
                         name=f"background-batch-child-{item['item_id']}",
                     )
                 )
             if child_tasks:
                 await asyncio.gather(*child_tasks)
-
-            await self._wait_for_background_ack(manager, task_id)
-            for item in items:
-                item_id = str(item["item_id"])
-                if manager.is_cancelled(task_id):
-                    raise asyncio.CancelledError
-                generated_result = generated.get(item_id)
-                if generated_result is None:
-                    continue
-                image_path, task_meta = generated_result
-                await self._wait_background_send_gate(target.umo)
-                if manager.is_cancelled(task_id):
-                    raise asyncio.CancelledError
-                send_attempt_id = manager.new_task_id("send")
-                await manager.update_item(
-                    task_id,
-                    item_id,
-                    {
-                        "state": "sending",
-                        "send_attempt_id": send_attempt_id,
-                        "delivery_state": "attempting",
-                    },
-                )
-                await manager.record_receipt(
-                    task_id,
-                    send_attempt_id=send_attempt_id,
-                    item_id=item_id,
-                    kind="image",
-                    delivery_state="attempting",
-                    transport=target.platform_name,
-                )
-                try:
-                    delivery_event = await self._send_background_image_once(
-                        target,
-                        image_path,
-                    )
-                except Exception as exc:
-                    unknown = self._is_unknown_delivery_error(exc)
-                    await manager.record_receipt(
-                        task_id,
-                        send_attempt_id=send_attempt_id,
-                        item_id=item_id,
-                        kind="image",
-                        delivery_state="unknown" if unknown else "not_started",
-                        transport=target.platform_name,
-                        response_digest=hashlib.sha256(str(exc).encode()).hexdigest(),
-                    )
-                    await manager.update_item(
-                        task_id,
-                        item_id,
-                        {
-                            "state": "unknown" if unknown else "failed",
-                            "image_generated": True,
-                            "image_sent": False,
-                            "delivery_state": "unknown" if unknown else "not_started",
-                            "error_code": "delivery_unknown"
-                            if unknown
-                            else "delivery_failed",
-                            "error_message": manager.sanitize_error(exc),
-                        },
-                        release_if_terminal=True,
-                    )
-                    continue
-                await manager.record_receipt(
-                    task_id,
-                    send_attempt_id=send_attempt_id,
-                    item_id=item_id,
-                    kind="image",
-                    delivery_state="confirmed",
-                    transport=target.platform_name,
-                    response_digest=hashlib.sha256(
-                        str(image_path).encode()
-                    ).hexdigest(),
-                )
-                await self._publish_context_result(
-                    delivery_event,
-                    image_path,
-                    task_meta,
-                    receipt=reference_receipt,
-                    task_id=item_id,
-                )
-                self._remember_last_image(delivery_event, image_path)
-                await self._save_last_image_task_meta(delivery_event, task_meta)
-                await manager.update_item(
-                    task_id,
-                    item_id,
-                    {
-                        "task_meta": task_meta,
-                        "state": "completed",
-                        "image_generated": True,
-                        "image_sent": True,
-                        "delivery_state": "confirmed",
-                    },
-                    release_if_terminal=True,
-                )
+            await ready_queue.put(None)
+            await delivery_task
+            if not ack_waited:
+                await self._wait_for_background_ack(manager, task_id)
 
             current = await manager.get_task(task_id)
             if current is None:
@@ -6222,10 +6462,13 @@ class GiteeAIImagePlugin(Star):
             )
             await self._dispatch_background_completion(manager, record, target)
         except asyncio.CancelledError:
-            for child in child_tasks:
-                child.cancel()
-            if child_tasks:
-                await asyncio.gather(*child_tasks, return_exceptions=True)
+            pending_tasks = list(child_tasks)
+            if delivery_task is not None and not delivery_task.done():
+                pending_tasks.append(delivery_task)
+            for pending in pending_tasks:
+                pending.cancel()
+            if pending_tasks:
+                await asyncio.gather(*pending_tasks, return_exceptions=True)
             record = await manager.get_task(task_id)
             if record and record.get("state") not in TERMINAL_STATES:
                 try:
@@ -6247,6 +6490,13 @@ class GiteeAIImagePlugin(Star):
                     await self._dispatch_background_completion(manager, record, target)
             raise
         except Exception as exc:
+            pending_tasks = list(child_tasks)
+            if delivery_task is not None and not delivery_task.done():
+                pending_tasks.append(delivery_task)
+            for pending in pending_tasks:
+                pending.cancel()
+            if pending_tasks:
+                await asyncio.gather(*pending_tasks, return_exceptions=True)
             logger.error(
                 "[background-image] batch task failed: task=%s err=%s",
                 task_id,

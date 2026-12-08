@@ -680,8 +680,145 @@ async def test_transport_arm_suppresses_agent_reply_after_watchdog_takeover(tmp_
     await plugin.arm_background_task_result_transport(event)
 
     assert event.is_stopped()
+    assert event.get_result().chain == []
     assert not event.get_extra("_gitee_bg_transport_probe_armed", False)
     await manager.mark_notification(token, "failed", attempt_id=watchdog_attempt)
+    await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_high_priority_guard_suppresses_stale_completion_before_splitters(
+    tmp_path,
+):
+    mod, _ = _load_module()
+    manager = mod.BackgroundImageTaskManager(tmp_path, heartbeat_seconds=60)
+    await manager.start()
+    plugin = _plugin(mod, manager)
+    target = _target(mod)
+    record, _ = await manager.create_task_record(
+        _base_record(manager, "img_stale_guard", target),
+        reservation=1,
+    )
+    terminal = await manager.transition(
+        record["task_id"],
+        "completed",
+        {
+            "image_generated": True,
+            "image_sent": True,
+            "delivery_state": "confirmed",
+        },
+        queue_notification=True,
+    )
+    token = terminal["notification_token"]
+    agent_attempt = "notify-agent-guard"
+    assert await manager.claim_notification(token, agent_attempt) is not None
+    await manager.mark_notification(token, "queued", attempt_id=agent_attempt)
+    watchdog_attempt = "notify-watchdog-guard"
+    assert await manager.claim_notification(token, watchdog_attempt) is not None
+
+    event = _Event()
+    event.set_extra("_gitee_bg_task_id", record["task_id"])
+    event.set_extra("_gitee_bg_notification_token", token)
+    event.set_extra("_gitee_bg_notification_attempt", agent_attempt)
+    event.set_result(_Result([mod.Plain("照片发出来了。")]))
+
+    await plugin.guard_background_completion_result(event)
+
+    assert event.is_stopped()
+    assert event.get_result().chain == []
+    await manager.mark_notification(token, "failed", attempt_id=watchdog_attempt)
+    await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_waking_user_message_supersedes_in_flight_synthetic_completion(
+    tmp_path,
+    monkeypatch,
+):
+    mod, _ = _load_module()
+    manager = mod.BackgroundImageTaskManager(tmp_path, heartbeat_seconds=60)
+    await manager.start()
+    plugin = _plugin(mod, manager)
+    target = _target(mod)
+    record, _ = await manager.create_task_record(
+        _base_record(manager, "img_superseded_completion", target),
+        reservation=1,
+    )
+    terminal = await manager.transition(
+        record["task_id"],
+        "completed",
+        {
+            "image_generated": True,
+            "image_sent": True,
+            "delivery_state": "confirmed",
+        },
+        queue_notification=True,
+    )
+
+    class _FakeActiveRegistry:
+        def __init__(self):
+            self._signals = {}
+            self._agent_stop_callbacks = {}
+
+        def get_background_stop_signal(self, ev):
+            return self._signals.setdefault(ev, asyncio.Event())
+
+    fake_registry = _FakeActiveRegistry()
+    fake_module = types.ModuleType("astrbot.core.utils.active_event_registry")
+    fake_module.active_event_registry = fake_registry
+    monkeypatch.setitem(
+        sys.modules,
+        "astrbot.core.utils.active_event_registry",
+        fake_module,
+    )
+
+    async def safe_context(self, current_target):
+        return True, types.SimpleNamespace(cid="conversation")
+
+    class _Synthetic(_Event):
+        def request_llm(self, **kwargs):
+            return types.SimpleNamespace(**kwargs)
+
+    async def rebuild(self, current_target, *, message=None, message_str=""):
+        return _Synthetic()
+
+    plugin._background_context_is_safe = types.MethodType(safe_context, plugin)
+    plugin._rebuild_background_event = types.MethodType(rebuild, plugin)
+    dispatch = asyncio.create_task(
+        plugin._dispatch_background_completion(manager, terminal, target)
+    )
+    for _ in range(100):
+        if plugin.context.adapter.committed:
+            break
+        await asyncio.sleep(0.01)
+    assert len(plugin.context.adapter.committed) == 1
+    synthetic = plugin.context.adapter.committed[0]
+    synthetic.set_result(_Result([mod.Plain("准备好的台词")]))
+    stopped_turns = []
+    fake_registry._agent_stop_callbacks[synthetic] = {lambda: stopped_turns.append(True)}
+
+    # Non-waking group chatter must NOT supersede the active completion.
+    group_chatter = _Event(group=True)
+    group_chatter.is_at_or_wake_command = False
+    group_chatter.message_str = "哈哈"
+    await plugin.handle_background_session_commands(group_chatter)
+    assert not synthetic.is_stopped()
+    assert stopped_turns == []
+
+    # A waking user message MUST cancel and silence the in-flight completion.
+    waking_user = _Event(group=True)
+    waking_user.is_at_or_wake_command = True
+    waking_user.message_str = "再来两张"
+    await plugin.handle_background_session_commands(waking_user)
+    await asyncio.wait_for(dispatch, timeout=1)
+
+    assert synthetic.is_stopped()
+    assert synthetic.get_result().chain == []
+    assert synthetic.get_extra("agent_stop_requested") is True
+    assert fake_registry.get_background_stop_signal(synthetic).is_set()
+    assert stopped_turns == [True]
+    updated = await manager.get_task(record["task_id"])
+    assert updated["notification_state"] == "failed"
     await manager.close()
 
 
@@ -1231,7 +1368,7 @@ async def test_background_batch_rejects_planner_count_mismatch(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_background_batch_sends_successes_in_index_order_after_out_of_order_generation(
+async def test_background_batch_streams_completed_items_before_slow_sibling_finishes(
     tmp_path,
 ):
     mod, _ = _load_module()
@@ -1246,14 +1383,14 @@ async def test_background_batch_sends_successes_in_index_order_after_out_of_orde
     target = _target(mod)
     record = _base_record(
         manager,
-        "batch_ordered_delivery",
+        "batch_streaming_delivery",
         target,
         kind="batch",
         state="planning",
     )
     record.update({"requested_count": 3, "ack_state": "sent"})
     stored, _ = await manager.create_task_record(record, reservation=3)
-    third_generated = asyncio.Event()
+    third_sent = asyncio.Event()
     release_first = asyncio.Event()
     generation_order = []
     send_order = []
@@ -1276,15 +1413,16 @@ async def test_background_batch_sends_successes_in_index_order_after_out_of_orde
             await release_first.wait()
         elif index == 2:
             raise RuntimeError("controlled child failure")
-        else:
-            third_generated.set()
         generation_order.append(index)
         image_path = tmp_path / f"image-{index}.png"
         image_path.write_bytes(f"image-{index}".encode())
         return image_path, {"index": index}
 
     async def send_once(self, current_target, image_path):
-        send_order.append(int(image_path.stem.rsplit("-", 1)[1]))
+        index = int(image_path.stem.rsplit("-", 1)[1])
+        send_order.append(index)
+        if index == 3:
+            third_sent.set()
         return _Event()
 
     def remember(self, delivery_event, image_path):
@@ -1316,13 +1454,17 @@ async def test_background_batch_sends_successes_in_index_order_after_out_of_orde
     batch_task = asyncio.create_task(
         plugin._run_background_batch(manager, stored["task_id"], job, target)
     )
-    await asyncio.wait_for(third_generated.wait(), timeout=1)
+    # Item 3 must be delivered immediately even while item 1 is still blocked.
+    await asyncio.wait_for(third_sent.wait(), timeout=1)
+    assert send_order == [3]
+    assert not release_first.is_set()
+
     release_first.set()
     await asyncio.wait_for(batch_task, timeout=2)
 
     current = await manager.get_task(stored["task_id"])
     assert generation_order == [3, 1]
-    assert send_order == [1, 3], json.dumps(current, ensure_ascii=False, indent=2)
+    assert send_order == [3, 1], json.dumps(current, ensure_ascii=False, indent=2)
     assert current["state"] == "partial"
     assert current["sent_count"] == 2
     assert current["failed_count"] == 1
@@ -1333,6 +1475,236 @@ async def test_background_batch_sends_successes_in_index_order_after_out_of_orde
     ]
     assert len(dispatched) == 1
     await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_background_batch_cancellation_stops_streaming_delivery_and_slow_children(
+    tmp_path,
+):
+    mod, _ = _load_module()
+    manager = mod.BackgroundImageTaskManager(
+        tmp_path,
+        max_running=2,
+        heartbeat_seconds=60,
+    )
+    await manager.start()
+    plugin = _plugin(mod, manager)
+    plugin.config["features"]["draw"]["batch_concurrency"] = 2
+    target = _target(mod)
+    record = _base_record(
+        manager,
+        "batch_cancel_streaming",
+        target,
+        kind="batch",
+        state="planning",
+    )
+    record.update({"requested_count": 2, "ack_state": "sent"})
+    stored, _ = await manager.create_task_record(record, reservation=2)
+    first_sent = asyncio.Event()
+    second_started = asyncio.Event()
+    second_cancelled = asyncio.Event()
+
+    async def plan(self, **kwargs):
+        return [
+            mod.PlannedPromptItem(
+                title=f"item-{index}",
+                prompt=f"prompt-{index}",
+                variation_focus=[f"focus-{index}"],
+                aspect_ratio="3:4",
+            )
+            for index in range(1, 3)
+        ]
+
+    async def execute(self, current_manager, job):
+        index = int(job.user_prompt.rsplit("-", 1)[1])
+        if index == 2:
+            second_started.set()
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                second_cancelled.set()
+                raise
+        image_path = tmp_path / f"cancel-image-{index}.png"
+        image_path.write_bytes(b"img")
+        return image_path, {"index": index}
+
+    async def send_once(self, current_target, image_path):
+        return _Event()
+
+    async def save_meta(self, delivery_event, task_meta):
+        first_sent.set()
+
+    plugin._plan_batch_prompt_items = types.MethodType(plan, plugin)
+    plugin._execute_prepared_image_job = types.MethodType(execute, plugin)
+    plugin._send_background_image_once = types.MethodType(send_once, plugin)
+    plugin._remember_last_image = types.MethodType(lambda self, e, p: None, plugin)
+    plugin._save_last_image_task_meta = types.MethodType(save_meta, plugin)
+    plugin._dispatch_background_completion = types.MethodType(
+        AsyncMock(return_value=None), plugin
+    )
+    job = mod.PreparedBatchJob(
+        mode="draw",
+        user_prompt="two portraits",
+        requested_count=2,
+        backend=None,
+        output={"exact_size": None, "aspect_ratio": "3:4", "resolution": "2K"},
+    )
+
+    worker = manager.start_worker(
+        stored["task_id"],
+        lambda: plugin._run_background_batch(manager, stored["task_id"], job, target),
+    )
+    await asyncio.wait_for(first_sent.wait(), timeout=1)
+    await asyncio.wait_for(second_started.wait(), timeout=1)
+    # Wait briefly until item 1 reaches completed before cancelling.
+    for _ in range(50):
+        snapshot = await manager.get_task(stored["task_id"])
+        if snapshot["items"][0]["state"] == "completed":
+            break
+        await asyncio.sleep(0.01)
+    assert await manager.cancel_task(stored["task_id"], "user requested /stop")
+    await asyncio.wait_for(asyncio.gather(worker, return_exceptions=True), timeout=1)
+
+    current = await manager.get_task(stored["task_id"])
+    assert current["state"] == "cancelled"
+    assert current["items"][0]["state"] == "completed"
+    await manager.close()
+    assert second_cancelled.is_set()
+
+
+@pytest.mark.asyncio
+async def test_notification_watchdog_cancels_active_completion_agent_turn(
+    tmp_path,
+    monkeypatch,
+):
+    mod, _ = _load_module()
+    manager = mod.BackgroundImageTaskManager(tmp_path, heartbeat_seconds=60)
+    await manager.start()
+    plugin = _plugin(mod, manager)
+    target = _target(mod)
+    record, _ = await manager.create_task_record(
+        _base_record(manager, "img_watchdog_cancel_turn", target),
+        reservation=1,
+    )
+    terminal = await manager.transition(
+        record["task_id"],
+        "completed",
+        {
+            "image_generated": True,
+            "image_sent": True,
+            "delivery_state": "confirmed",
+        },
+        queue_notification=True,
+    )
+    token = terminal["notification_token"]
+    agent_attempt = "notify-agent-wd"
+    assert await manager.claim_notification(token, agent_attempt) is not None
+    assert await manager.mark_notification(token, "queued", attempt_id=agent_attempt)
+
+    class _FakeActiveRegistry:
+        def __init__(self):
+            self._signals = {}
+            self._agent_stop_callbacks = {}
+
+        def get_background_stop_signal(self, ev):
+            return self._signals.setdefault(ev, asyncio.Event())
+
+    fake_registry = _FakeActiveRegistry()
+    fake_module = types.ModuleType("astrbot.core.utils.active_event_registry")
+    fake_module.active_event_registry = fake_registry
+    monkeypatch.setitem(
+        sys.modules,
+        "astrbot.core.utils.active_event_registry",
+        fake_module,
+    )
+
+    comp_event = _Event()
+    comp_event.set_result(_Result([mod.Plain("延迟很久的回复")]))
+    stopped = []
+    fake_registry._agent_stop_callbacks[comp_event] = {lambda: stopped.append(True)}
+    plugin._register_active_bg_completion(
+        target.umo, token, comp_event, record["task_id"], agent_attempt
+    )
+
+    async def skip_delay(seconds):
+        assert seconds == 90
+
+    monkeypatch.setattr(mod.asyncio, "sleep", skip_delay)
+    await plugin._background_notification_watchdog(
+        manager, record["task_id"], token, umo=target.umo
+    )
+
+    assert comp_event.is_stopped()
+    assert comp_event.get_result().chain == []
+    assert stopped == [True]
+    updated = await manager.get_task(record["task_id"])
+    assert updated["notification_state"] == "failed"
+    await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_studio_capture_for_delivery_is_nonblocking_for_chat_and_sync_for_studio(
+    tmp_path,
+):
+    import threading
+    from core import studio_capture
+
+    image_path = tmp_path / "sample.png"
+    image_path.write_bytes(b"png-bytes")
+    gate = threading.Event()
+    calls = []
+
+    class _SlowStore:
+        def add_image(self, blob, *, kind, metadata):
+            if not metadata.get("job_id"):
+                gate.wait(timeout=2)
+            calls.append((kind, dict(metadata)))
+            return {"id": f"asset_{len(calls)}"}
+
+    store = _SlowStore()
+
+    # Chat path (no job_id) must return immediately while archive finishes in background.
+    chat_token = studio_capture.capture_context.set({"source": "chat"})
+    try:
+        res = await asyncio.wait_for(
+            studio_capture.capture_result_for_delivery(
+                store,
+                image_path,
+                prompt="hello",
+                provider="p1",
+                model="m1",
+                output={},
+                mode="edit",
+            ),
+            timeout=0.5,
+        )
+        assert res is None
+    finally:
+        studio_capture.capture_context.reset(chat_token)
+
+    assert calls == []
+    gate.set()
+    await asyncio.wait_for(studio_capture.drain_pending_captures(), timeout=2)
+    assert len(calls) == 1
+    assert calls[0][0] == "history"
+    assert calls[0][1]["source"] == "chat"
+
+    # Studio WebUI path (with job_id) must archive synchronously and populate asset_id.
+    studio_token = studio_capture.capture_context.set({"job_id": "studio_job_1"})
+    try:
+        asset = await studio_capture.capture_result_for_delivery(
+            store,
+            image_path,
+            prompt="studio",
+            provider="p1",
+            model="m1",
+            output={},
+            mode="text",
+        )
+        assert asset is not None
+        assert studio_capture.capture_context.get()["asset_id"] == asset["id"]
+    finally:
+        studio_capture.capture_context.reset(studio_token)
 
 
 @pytest.mark.parametrize(
