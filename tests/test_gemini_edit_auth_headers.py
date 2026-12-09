@@ -391,6 +391,72 @@ class GeminiEditAuthHeaderTests(unittest.IsolatedAsyncioTestCase):
             {"resolution": "4K", "aspect_ratio": "3:4"},
         )
 
+    async def test_banana3_omits_max_output_tokens_and_sends_8k_and_high_thinking(self):
+        mod = _load_module()
+        backend = mod.GeminiEditBackend(
+            imgr=object(),
+            settings={
+                "api_keys": ["test-key"],
+                "model": "gemini-nano-banana-3",
+                "resolution": "8K",
+                "thinking_level": "high",
+                "max_output_tokens": 8192,
+                "extra_body": {"generationConfig": {"maxOutputTokens": 4096}},
+            },
+        )
+        fake_session = _FakeSession()
+        backend._get_session = AsyncMock(return_value=fake_session)
+
+        await backend._request([{"text": "test"}], aspect_ratio="3:4")
+
+        gen_cfg = fake_session.last_json["generationConfig"]
+        self.assertNotIn("maxOutputTokens", gen_cfg)
+        self.assertNotIn("max_output_tokens", gen_cfg)
+        self.assertEqual(
+            gen_cfg["imageConfig"], {"imageSize": "8K", "aspectRatio": "3:4"}
+        )
+        self.assertEqual(gen_cfg["thinkingConfig"], {"thinkingLevel": "HIGH"})
+
+    async def test_max_output_tokens_400_retries_once_without_field(self):
+        mod = _load_module()
+        backend = mod.GeminiEditBackend(
+            imgr=object(),
+            settings={
+                "api_keys": ["test-key"],
+                "model": "gemini-future-image-model",
+                "resolution": "4K",
+                "max_output_tokens": 8192,
+                "max_retries": 0,
+            },
+        )
+
+        class _RetryOnceSession:
+            def __init__(self):
+                self.calls = []
+
+            def post(self, url, json=None, headers=None, proxy=None):
+                import copy
+
+                self.calls.append(copy.deepcopy(json))
+                if len(self.calls) == 1:
+                    return _FakeResponse(
+                        status=400,
+                        text='{"error":{"message":"max_output_tokens is not supported for this model"}}',
+                    )
+                return _FakeResponse(status=200, payload={"candidates": []})
+
+        session = _RetryOnceSession()
+        backend._get_session = AsyncMock(return_value=session)
+
+        data = await backend._request([{"text": "test"}], aspect_ratio="3:4")
+
+        self.assertEqual(data, {"candidates": []})
+        self.assertEqual(len(session.calls), 2)
+        self.assertEqual(
+            session.calls[0]["generationConfig"].get("maxOutputTokens"), 8192
+        )
+        self.assertNotIn("maxOutputTokens", session.calls[1]["generationConfig"])
+
 
 if __name__ == "__main__":
     unittest.main()

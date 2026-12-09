@@ -153,3 +153,15 @@ def test_resolve_gpt_image_2_size_preserves_exact_and_rejects_unknown_ratio():
         resolve_gpt_image_2_size(OutputIntent(aspect_ratio="7:5", resolution="2K"))
         is None
     )
+
+
+def test_8k_prompt_and_size_support():
+    from core.output_spec import resolution_from_size
+
+    assert extract_output_intent_from_prompt("超清 8K 竖图 9:16") == OutputIntent(
+        aspect_ratio="9:16", resolution="8K"
+    )
+    assert parse_output_intent("3:4 8k") == OutputIntent(
+        aspect_ratio="3:4", resolution="8K"
+    )
+    assert resolution_from_size("8192x8192") == "8K"

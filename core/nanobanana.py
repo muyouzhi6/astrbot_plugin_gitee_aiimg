@@ -80,7 +80,6 @@ class NanoBananaService:
         payload = {
             "contents": [{"parts": [{"text": final_prompt}]}],
             "generationConfig": {
-                "maxOutputTokens": 8192,
                 "responseModalities": ["image", "text"],
                 "imageConfig": {"imageSize": self.resolution},
             },

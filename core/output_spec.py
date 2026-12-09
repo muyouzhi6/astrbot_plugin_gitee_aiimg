@@ -13,7 +13,7 @@ _ASPECT_RATIO_RE = re.compile(r"(\d{1,4}):(\d{1,4})")
 _RESOLUTION_RE = re.compile(r"[1-9]\d*[kK]")
 _PROMPT_EXACT_SIZE_RE = re.compile(r"(?<!\d)(\d{2,5})\s*[xX×]\s*(\d{2,5})(?!\d)")
 _PROMPT_ASPECT_RATIO_RE = re.compile(r"(?<!\d)(\d{1,4})\s*:\s*(\d{1,4})(?!\d)")
-_PROMPT_RESOLUTION_RE = re.compile(r"(?<![A-Za-z0-9])([124][kK])(?![A-Za-z0-9])")
+_PROMPT_RESOLUTION_RE = re.compile(r"(?<![A-Za-z0-9])([1248][kK])(?![A-Za-z0-9])")
 
 COMMON_ASPECT_RATIOS = (
     "1:1",
@@ -316,7 +316,9 @@ def resolution_from_size(size: str | None) -> str | None:
         return "1K"
     if longest_edge <= 2048:
         return "2K"
-    return "4K"
+    if longest_edge <= 4096:
+        return "4K"
+    return "8K"
 
 
 def is_gpt_image_2_model(model: str | None) -> bool:
@@ -409,7 +411,7 @@ def select_allowed_size(
         elif intent.aspect_ratio:
             return None
 
-    resolution_targets = {"1K": 1024, "2K": 2048, "4K": 4096}
+    resolution_targets = {"1K": 1024, "2K": 2048, "4K": 4096, "8K": 8192}
     target_edge = resolution_targets.get(str(intent.resolution or "").upper())
     if target_edge is None:
         normalized_default = normalize_exact_size(default_size)

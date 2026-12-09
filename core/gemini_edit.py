@@ -50,6 +50,12 @@ class GeminiEditBackend:
         self.api_url = conf.get("api_url", "https://generativelanguage.googleapis.com")
         self.model = conf.get("model", "gemini-3-pro-image-preview")
         self.resolution = conf.get("resolution", "4K")
+        self.thinking_level = self._normalize_thinking_level(
+            conf.get("thinking_level", "")
+        )
+        self.max_output_tokens = self._parse_optional_positive_int(
+            conf.get("max_output_tokens")
+        )
         self.timeout = max(1, min(int(conf.get("timeout", 600) or 600), 3600))
         self.max_retries = min(parse_max_retries(conf.get("max_retries")), 10)
         self.use_proxy = conf.get("use_proxy", False)
@@ -115,6 +121,50 @@ class GeminiEditBackend:
         return self.proxy_url if self.use_proxy and self.proxy_url else None
 
     @staticmethod
+    def _normalize_thinking_level(value: str | None) -> str:
+        text = str(value or "").strip().upper()
+        if text in {"MINIMAL", "LOW", "MEDIUM", "HIGH"}:
+            return text
+        return ""
+
+    @staticmethod
+    def _parse_optional_positive_int(value) -> int | None:
+        if value is None or value == "":
+            return None
+        try:
+            num = int(value)
+        except (TypeError, ValueError):
+            return None
+        return num if num > 0 else None
+
+    @staticmethod
+    def _model_forbids_max_output_tokens(model: str | None) -> bool:
+        normalized = str(model or "").strip().lower()
+        return "nano-banana-3" in normalized
+
+    @staticmethod
+    def _strip_max_output_tokens(payload: dict) -> bool:
+        removed = False
+        for cfg_key in ("generationConfig", "generation_config"):
+            cfg = payload.get(cfg_key)
+            if isinstance(cfg, dict):
+                for tok_key in ("maxOutputTokens", "max_output_tokens"):
+                    if tok_key in cfg:
+                        cfg.pop(tok_key, None)
+                        removed = True
+        return removed
+
+    @staticmethod
+    def _is_unsupported_max_output_tokens_error(text: str) -> bool:
+        lower = str(text or "").lower()
+        if "max_output_tokens" not in lower and "maxoutputtokens" not in lower:
+            return False
+        return any(
+            token in lower
+            for token in ("not supported", "unsupported", "unknown name", "invalid")
+        )
+
+    @staticmethod
     def _size_to_resolution(size: str | None) -> str | None:
         s = str(size or "").strip().lower().replace("×", "x")
         if not s:
@@ -125,6 +175,8 @@ class GeminiEditBackend:
             return "2K"
         if s == "4096x4096":
             return "4K"
+        if s == "8192x8192":
+            return "8K"
         return None
 
     @staticmethod
@@ -339,13 +391,20 @@ class GeminiEditBackend:
         if aspect_ratio:
             image_config["aspectRatio"] = str(aspect_ratio).strip()
 
+        generation_config: dict = {
+            "responseModalities": ["TEXT", "IMAGE"],
+            "imageConfig": image_config,
+        }
+        if self.max_output_tokens is not None:
+            generation_config["maxOutputTokens"] = self.max_output_tokens
+        if self.thinking_level:
+            generation_config["thinkingConfig"] = {
+                "thinkingLevel": self.thinking_level
+            }
+
         payload = {
             "contents": [{"role": "user", "parts": parts}],
-            "generationConfig": {
-                "maxOutputTokens": 8192,
-                "responseModalities": ["TEXT", "IMAGE"],
-                "imageConfig": image_config,
-            },
+            "generationConfig": generation_config,
             "safetySettings": [
                 {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
                 {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
@@ -361,12 +420,16 @@ class GeminiEditBackend:
         }
 
         payload = merge_request_body(payload, self.extra_body)
+        if self._model_forbids_max_output_tokens(self.model):
+            self._strip_max_output_tokens(payload)
         proxy = self._proxy()
         if proxy:
             logger.debug(f"[Gemini] 使用代理: {proxy}")
 
         session = await self._get_session()
-        for attempt in range(self.max_retries + 1):
+        attempt = 0
+        stripped_max_tokens = False
+        while attempt <= self.max_retries:
             api_key = await self._next_key()
             headers = {
                 "Content-Type": "application/json",
@@ -383,6 +446,18 @@ class GeminiEditBackend:
                 ) as resp:
                     if resp.status != 200:
                         error_text = await resp.text()
+                        if (
+                            resp.status == 400
+                            and not stripped_max_tokens
+                            and self._is_unsupported_max_output_tokens_error(error_text)
+                            and self._strip_max_output_tokens(payload)
+                        ):
+                            stripped_max_tokens = True
+                            logger.warning(
+                                "[Gemini] model=%s rejected maxOutputTokens, retrying without it",
+                                self.model,
+                            )
+                            continue
                         error = RuntimeError(
                             f"Gemini API 错误 ({resp.status}): {error_text[:200]}"
                         )
@@ -403,6 +478,19 @@ class GeminiEditBackend:
                             return data
 
                         error_msg = data["error"]
+                        if (
+                            not stripped_max_tokens
+                            and self._is_unsupported_max_output_tokens_error(
+                                str(error_msg)
+                            )
+                            and self._strip_max_output_tokens(payload)
+                        ):
+                            stripped_max_tokens = True
+                            logger.warning(
+                                "[Gemini] model=%s rejected maxOutputTokens in payload error, retrying without it",
+                                self.model,
+                            )
+                            continue
                         error = RuntimeError(f"Gemini API 错误: {error_msg}")
                         raw_code = (
                             error_msg.get("code")
@@ -445,6 +533,7 @@ class GeminiEditBackend:
                     retry_error,
                 )
                 await asyncio.sleep(delay)
+            attempt += 1
 
         raise RuntimeError("Gemini 请求失败")
 
@@ -666,7 +755,7 @@ class GeminiEditBackend:
         )
         logger.info(
             f"[Gemini] 开始改图: model={self.model}, "
-            f"resolution={final_resolution}, images={len(images)}"
+            f"resolution={final_resolution}, thinking={self.thinking_level or 'default'}, images={len(images)}"
         )
 
         lock_start, body, lock_end = split_face_lock(prompt)

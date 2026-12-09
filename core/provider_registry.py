@@ -473,6 +473,8 @@ class ProviderRegistry:
                 "api_keys": _as_list(conf.get("api_keys")),
                 "model": conf.get("model"),
                 "resolution": conf.get("default_resolution", "4K"),
+                "thinking_level": conf.get("thinking_level", ""),
+                "max_output_tokens": conf.get("max_output_tokens"),
                 "extra_body": conf.get("extra_body", {}),
                 "timeout": conf.get("timeout", DEFAULT_PROVIDER_TIMEOUT_SECONDS),
                 "max_retries": conf.get("max_retries", 2),

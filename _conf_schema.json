@@ -57,6 +57,7 @@
               "1K",
               "2K",
               "4K",
+              "8K",
               "1:1",
               "16:9",
               "9:16",
@@ -835,9 +836,23 @@
             "options": [
               "1K",
               "2K",
-              "4K"
+              "4K",
+              "8K"
             ],
             "default": "4K"
+          },
+          "thinking_level": {
+            "type": "string",
+            "description": "思考强度 (thinkingLevel)",
+            "hint": "留空使用模型默认；Nano Banana 3 支持 minimal / medium / high，设为 high 获取最高画质与构图精度。",
+            "options": [
+              "",
+              "minimal",
+              "low",
+              "medium",
+              "high"
+            ],
+            "default": ""
           },
           "timeout": {
             "type": "int",
