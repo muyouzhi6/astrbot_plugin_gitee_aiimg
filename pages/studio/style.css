@@ -341,6 +341,20 @@ main {
   outline: 4px solid var(--accent);
   background: transparent !important;
 }
+.canvas-layer.has-alpha {
+  box-shadow: none;
+}
+.result-image.has-alpha,
+.large-image.has-alpha {
+  background-image:
+    linear-gradient(45deg, #d8dce2 25%, transparent 25%),
+    linear-gradient(-45deg, #d8dce2 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #d8dce2 75%),
+    linear-gradient(-45deg, transparent 75%, #d8dce2 75%);
+  background-size: 20px 20px;
+  background-position: 0 0, 0 10px, 10px -10px, -10px 0;
+  background-color: #f3f5f8;
+}
 .canvas-layer img {
   width: 100%;
   height: 100%;

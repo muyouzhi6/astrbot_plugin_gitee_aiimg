@@ -42,7 +42,35 @@ export class Canvas {
       width,
       height: (width * asset.height) / asset.width,
       rotation: 0,
+      has_alpha: Boolean(asset.has_alpha),
     });
+    this.selected = this.doc.layers.at(-1).id;
+    this.update();
+  }
+  async addStack(assets) {
+    const list = (assets || []).filter((a) => a && a.id && a.width > 0 && a.height > 0);
+    if (!list.length) return;
+    this.snapshot();
+    const base = list[0];
+    const width = Math.min(base.width, 900);
+    const height = (width * base.height) / base.width;
+    const offset = this.doc.layers.length ? 80 : 0;
+    const x = this.doc.layers.length
+      ? Math.max(...this.doc.layers.map((l) => l.x + l.width)) + offset
+      : 0;
+    const y = 0;
+    for (const asset of list) {
+      this.doc.layers.push({
+        id: uid(),
+        asset_id: asset.id,
+        x,
+        y,
+        width,
+        height,
+        rotation: 0,
+        has_alpha: Boolean(asset.has_alpha),
+      });
+    }
     this.selected = this.doc.layers.at(-1).id;
     this.update();
   }
@@ -146,7 +174,9 @@ export class Canvas {
       }
       existing.delete(l.id);
       el.className =
-        "canvas-layer" + (this.selected === l.id ? " selected" : "");
+        "canvas-layer" +
+        (this.selected === l.id ? " selected" : "") +
+        (l.has_alpha ? " has-alpha" : "");
       Object.assign(el.style, {
         left: l.x + "px",
         top: l.y + "px",

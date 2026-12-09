@@ -21,6 +21,7 @@ import math
 import re
 import time
 import uuid
+import zipfile
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -2817,6 +2818,53 @@ class GiteeAIImagePlugin(Star):
         finally:
             event.stop_event()
 
+    @filter.command("拆图层", alias={"图层拆分", "拆分层", "decompose"})
+    @filter.custom_filter(ImageCommandWakePrefixFilter)
+    async def decompose_layers_command(
+        self, event: AstrMessageEvent, prompt: str = ""
+    ):
+        """把图片拆分为背景底图与多个透明 PNG 图层
+
+        用法: /拆图层 [@provider_id] [可选拆分说明] [分辨率]
+        需要同时发送或引用图片
+        """
+        event.should_call_llm(True)
+        raw_message = str(getattr(event, "message_str", "") or "").strip()
+        raw_parts = raw_message.split(maxsplit=1)
+        command_prompt = raw_parts[1].strip() if len(raw_parts) == 2 else ""
+        if not command_prompt:
+            command_prompt = prompt
+        try:
+            await self._do_decompose_layers(event, command_prompt, backend=None)
+        finally:
+            event.stop_event()
+
+    @filter.regex(r".*[/!！.。．](拆图层|图层拆分|拆分层|decompose)(?:\s|$)", priority=-10)
+    @filter.custom_filter(ImageCommandWakePrefixFilter)
+    async def decompose_layers_regex_fallback(self, event: AstrMessageEvent):
+        """兼容"图片在前、文字在后"的消息：确保 /拆图层 能触发。"""
+        msg = (event.message_str or "").strip()
+        command_names = ("拆图层", "图层拆分", "拆分层", "decompose")
+        if self._is_framework_direct_command_text(msg, command_names, allow_bare=False):
+            return
+        try:
+            if not await self._has_message_images_or_avatar_mentions(event):
+                return
+        except Exception:
+            return
+
+        prompt = ""
+        matched = False
+        for name in command_names:
+            found_in_chain, prompt = self._extract_command_arg_from_chain(event, name)
+            if found_in_chain:
+                matched = True
+                break
+        if matched:
+            event.should_call_llm(True)
+            await self._do_decompose_layers(event, prompt, backend=None)
+            event.stop_event()
+
     @filter.command("重发图片")
     async def resend_last_image(self, event: AstrMessageEvent):
         """重发最近一次生成/改图的图片（不重新生成，不消耗次数）。"""
@@ -3335,6 +3383,7 @@ class GiteeAIImagePlugin(Star):
 
 ━━ 基础命令 ━━
 /aiedit [@provider_id] <提示词>
+/拆图层 [@provider_id] [可选拆分说明] [分辨率]
 
 ━━ 使用方式 ━━
 1. 发送图片 + 命令
@@ -4414,6 +4463,110 @@ class GiteeAIImagePlugin(Star):
             else None,
         }
         return self._llm_tool_text_result(json.dumps(payload, ensure_ascii=False))
+
+    @filter.llm_tool(name="aiimg_decompose_layers")
+    async def aiimg_decompose_layers(
+        self,
+        event: AstrMessageEvent,
+        prompt: str = "",
+        backend: str = "auto",
+        resolution: str = "auto",
+        aspect_ratio: str = "auto",
+        reference_image_ids: list[str] | None = None,
+    ):
+        """将图片拆分为背景底图和多个对齐的透明 PNG 图层 (需支持拆图层的 Gemini 服务商, 优先 Nano Banana 3).
+
+        仅在用户明确要求"拆图层/分离图层/图层拆解/提取背景与透明前景层"时调用.
+
+        Args:
+            prompt(string): 可选拆分说明, 留空则自动拆分为背景底图和各个前景透明图层
+            backend(string): auto=自动优先选择 nano-banana-3; 也可指定 provider_id
+            resolution(string): 输出分辨率, 默认 auto; 可传 1K、2K、4K、8K
+            aspect_ratio(string): 可选画幅比例, 默认 auto 跟随原图
+            reference_image_ids(array[string]): 可选 ContextAware 图片 ID; 留空则读取当前消息/引用图片
+        """
+        user_id = str(event.get_sender_id() or "")
+        request_id = self._debounce_key(event, "layers", user_id)
+        if self.debouncer.hit(request_id):
+            await mark_success(event)
+            return self._llm_tool_text_result(
+                "This layer decomposition request is already being handled. Do not submit it again."
+            )
+
+        bytes_images: list[bytes] = []
+        if reference_image_ids:
+            try:
+                selection = await self._prepare_context_reference_request(
+                    event, reference_image_ids, None
+                )
+                if selection and getattr(selection, "images", None):
+                    bytes_images = list(selection.images)
+            except Exception as exc:
+                return self._llm_tool_text_result(f"读取参考图失败: {exc}")
+
+        if not bytes_images:
+            image_segs = await get_images_from_event(
+                event,
+                include_avatar=True,
+                include_sender_avatar_fallback=False,
+            )
+            for seg in image_segs:
+                try:
+                    b64 = await seg.convert_to_base64()
+                    bytes_images.append(decode_base64_image_payload(b64))
+                except Exception as exc:
+                    logger.warning("[拆图层] 图片转换失败，跳过: %s", exc)
+
+        if not bytes_images:
+            await self._signal_llm_tool_failure(event)
+            return self._llm_tool_text_result(
+                "未找到需要拆图层的图片, 请发送或引用一张图片后重试."
+            )
+
+        provider = str(backend or "").strip()
+        if provider.lower() in {"", "auto", "default"}:
+            provider = None
+        output_intent = merge_output_intents(
+            OutputIntent(
+                aspect_ratio=None
+                if str(aspect_ratio or "").strip().lower() in {"", "auto"}
+                else normalize_aspect_ratio(aspect_ratio),
+                resolution=None
+                if str(resolution or "").strip().lower() in {"", "auto"}
+                else str(resolution).strip().upper(),
+            )
+        )
+        if not await self._begin_user_job(user_id, kind="image"):
+            await self._signal_llm_tool_failure(event)
+            return self._llm_tool_text_result("当前已有正在进行的图片任务, 请稍后再试.")
+
+        try:
+            await mark_processing(event)
+            layer_paths = await self.edit.decompose_layers(
+                bytes_images[:1],
+                prompt=(prompt or "").strip(),
+                backend=provider,
+                output_intent=output_intent,
+            )
+            sent_count, zip_sent = await self._deliver_decomposed_layers(
+                event, layer_paths
+            )
+            if sent_count == 0 and not zip_sent:
+                await self._signal_llm_tool_failure(event)
+                return self._llm_tool_text_result(
+                    "图层已生成但发送到会话失败, 请稍后重试."
+                )
+            await mark_success(event)
+            zip_note = ", 并已附上无损透明 PNG 压缩包" if zip_sent else ""
+            return self._llm_tool_text_result(
+                f"已完成图层拆分, 共 {len(layer_paths)} 个对齐图层 (已发送 {sent_count} 张预览图{zip_note})."
+            )
+        except Exception as exc:
+            logger.error("[拆图层] LLM tool 失败: %s", exc)
+            await self._signal_llm_tool_failure(event)
+            return self._llm_tool_text_result(f"拆图层失败: {exc}")
+        finally:
+            await self._end_user_job(user_id, kind="image")
 
     @filter.llm_tool()
     async def grok_generate_video(
@@ -7387,6 +7540,137 @@ class GiteeAIImagePlugin(Star):
 
         except Exception as e:
             logger.error(f"[改图] 失败: {e}")
+            await mark_failed(event)
+        finally:
+            await self._end_user_job(user_id, kind="image")
+
+    @staticmethod
+    def _build_layers_zip_sync(layer_paths: list[Path], zip_path: Path) -> Path:
+        zip_path.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
+            for idx, p in enumerate(layer_paths):
+                suffix = p.suffix.lower() or ".png"
+                arcname = (
+                    f"layer_{idx:02d}_background{suffix}"
+                    if idx == 0
+                    else f"layer_{idx:02d}{suffix}"
+                )
+                zf.write(p, arcname=arcname)
+        return zip_path
+
+    async def _deliver_decomposed_layers(
+        self, event: AstrMessageEvent, layer_paths: list[Path]
+    ) -> tuple[int, bool]:
+        sent_count = 0
+        for p in layer_paths:
+            self._remember_last_image(event, p)
+            res = await self._send_image_with_fallback(event, p)
+            if res:
+                sent_count += 1
+
+        zip_sent = False
+        if layer_paths:
+            zip_path = (
+                Path(get_astrbot_temp_path())
+                / f"layers_{int(time.time())}_{uuid.uuid4().hex[:6]}.zip"
+            )
+            try:
+                await asyncio.to_thread(
+                    self._build_layers_zip_sync, layer_paths, zip_path
+                )
+                await event.send(
+                    event.chain_result([File(name=zip_path.name, file=str(zip_path))])
+                )
+                zip_sent = True
+            except Exception as exc:
+                logger.warning("[拆图层] 发送透明图层压缩包失败(忽略): %s", exc)
+            finally:
+                try:
+                    zip_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return sent_count, zip_sent
+
+    async def _do_decompose_layers(
+        self,
+        event: AstrMessageEvent,
+        prompt: str = "",
+        backend: str | None = None,
+    ):
+        """统一拆图层命令执行入口"""
+        user_id = str(event.get_sender_id() or "")
+        request_id = self._debounce_key(event, "layers", user_id)
+
+        if self.debouncer.hit(request_id):
+            await mark_failed(event)
+            return
+
+        p = (prompt or "").strip()
+        if backend is None and p:
+            override, rest = self._parse_provider_override_prefix(p)
+            if override:
+                backend = override
+                prompt = rest
+        try:
+            prompt, output_intent = split_prompt_output_suffix(prompt)
+        except ValueError as exc:
+            logger.warning("[拆图层] 输出参数无效: %s", exc)
+            await mark_failed(event)
+            return
+
+        image_segs = await get_images_from_event(
+            event,
+            include_avatar=True,
+            include_sender_avatar_fallback=False,
+        )
+        if not image_segs:
+            await mark_failed(event)
+            return
+
+        bytes_images: list[bytes] = []
+        for seg in image_segs:
+            try:
+                b64 = await seg.convert_to_base64()
+                bytes_images.append(decode_base64_image_payload(b64))
+            except Exception as e:
+                logger.warning(f"[拆图层] 图片转换失败，跳过: {e}")
+
+        if not bytes_images:
+            await mark_failed(event)
+            return
+
+        if not await self._begin_user_job(user_id, kind="image"):
+            await mark_failed(event)
+            return
+
+        try:
+            await mark_processing(event)
+            t_start = time.perf_counter()
+            layer_paths = await self.edit.decompose_layers(
+                bytes_images[:1],
+                prompt=prompt,
+                backend=backend,
+                output_intent=output_intent,
+            )
+            t_end = time.perf_counter()
+
+            sent_count, zip_sent = await self._deliver_decomposed_layers(
+                event, layer_paths
+            )
+            if sent_count == 0 and not zip_sent:
+                await mark_failed(event)
+                return
+
+            await mark_success(event)
+            logger.info(
+                "[拆图层] 完成: layers=%s sent=%s zip=%s 耗时=%.2fs",
+                len(layer_paths),
+                sent_count,
+                zip_sent,
+                t_end - t_start,
+            )
+        except Exception as e:
+            logger.error(f"[拆图层] 失败: {e}")
             await mark_failed(event)
         finally:
             await self._end_user_job(user_id, kind="image")

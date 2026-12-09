@@ -37,6 +37,14 @@ if TYPE_CHECKING:
 
 class GeminiEditBackend:
     supports_ordered_references = True
+    supports_layer_decomposition = True
+
+    DEFAULT_LAYER_DECOMPOSITION_PROMPT = (
+        "Decompose this image into separate full-canvas layers in a single response:\n"
+        "1. Layer 0: Clean background plate with the main subject and foreground elements completely removed and naturally inpainted.\n"
+        "2. Subsequent layers: Individual coordinate-aligned transparent RGBA PNG cutout layers for the main subject and distinct foreground objects, accessories, graphics, or text.\n"
+        "Output all layers as separate full-canvas images of identical dimensions."
+    )
 
     """Gemini 原生 API 图像后端（文生图 + 改图）。"""
 
@@ -364,12 +372,28 @@ class GeminiEditBackend:
                 )
         return downloaded
 
+    @staticmethod
+    def _normalize_background(value: str | None) -> str:
+        text = str(value or "").strip().upper()
+        if text in {"AUTO", "TRANSPARENT", "OPAQUE"}:
+            return text
+        return ""
+
+    @staticmethod
+    def _normalize_image_task(value: str | None) -> str:
+        text = str(value or "").strip().lower()
+        if text == "upscale":
+            return text
+        return ""
+
     async def _request(
         self,
         parts: list[dict],
         *,
         resolution: str | None = None,
         aspect_ratio: str | None = None,
+        background: str | None = None,
+        image_task: str | None = None,
     ) -> dict:
         """Send a Gemini native request with bounded transport retries.
 
@@ -377,6 +401,8 @@ class GeminiEditBackend:
             parts: Gemini content parts for the user message.
             resolution: Optional image resolution override.
             aspect_ratio: Optional image aspect ratio override.
+            background: Optional background mode (AUTO, TRANSPARENT, OPAQUE).
+            image_task: Optional native image task (e.g. upscale).
 
         Returns:
             Parsed Gemini response payload.
@@ -387,9 +413,15 @@ class GeminiEditBackend:
         url = self._build_url()
         image_size = str(resolution or self.resolution or "4K").strip() or "4K"
 
-        image_config = {"imageSize": image_size}
+        image_config: dict[str, str] = {"imageSize": image_size}
         if aspect_ratio:
             image_config["aspectRatio"] = str(aspect_ratio).strip()
+        normalized_bg = self._normalize_background(background)
+        if normalized_bg:
+            image_config["background"] = normalized_bg
+        normalized_task = self._normalize_image_task(image_task)
+        if normalized_task:
+            image_config["task"] = normalized_task
 
         generation_config: dict = {
             "responseModalities": ["TEXT", "IMAGE"],
@@ -539,7 +571,8 @@ class GeminiEditBackend:
 
     @staticmethod
     def _extract_images(data: dict) -> list[bytes]:
-        all_images: list[bytes] = []
+        output_images: list[bytes] = []
+        thought_images: list[bytes] = []
         for candidate in data.get("candidates", []):
             content = candidate.get("content", {})
             if not isinstance(content, dict):
@@ -555,10 +588,15 @@ class GeminiEditBackend:
                 if not isinstance(b64_data, str) or not b64_data.strip():
                     continue
                 try:
-                    all_images.append(base64.b64decode(b64_data))
+                    decoded = base64.b64decode(b64_data)
                 except Exception as e:
                     logger.warning(f"[Gemini] inlineData 解码失败，已跳过: {e}")
-        return all_images
+                    continue
+                if part.get("thought") is True:
+                    thought_images.append(decoded)
+                else:
+                    output_images.append(decoded)
+        return output_images if output_images else thought_images
 
     @staticmethod
     def _build_no_image_reason(data: dict) -> str:
@@ -822,3 +860,84 @@ class GeminiEditBackend:
         )
 
         return result_path
+
+    async def decompose_layers(
+        self,
+        images: list[bytes],
+        *,
+        prompt: str = "",
+        size: str | None = None,
+        resolution: str | None = None,
+        aspect_ratio: str | None = None,
+        background: str | None = None,
+        **_,
+    ) -> list[Path]:
+        """Decompose an image into registered background + RGBA PNG layers."""
+        if not images:
+            raise ValueError("至少需要一张图片")
+        t_start = time.perf_counter()
+
+        final_resolution = (
+            str(
+                resolution or self._size_to_resolution(size) or self.resolution or "2K"
+            ).strip()
+            or "2K"
+        )
+        logger.info(
+            f"[Gemini] 开始拆图层: model={self.model}, "
+            f"resolution={final_resolution}, thinking={self.thinking_level or 'default'}, images={len(images)}"
+        )
+
+        user_prompt = str(prompt or "").strip()
+        final_prompt = self.DEFAULT_LAYER_DECOMPOSITION_PROMPT
+        if user_prompt:
+            final_prompt = (
+                f"{final_prompt}\n"
+                f"Additional layer breakdown instructions: {user_prompt}"
+            )
+
+        parts: list[dict] = []
+        for img_bytes in images:
+            mime, _ = guess_image_mime_and_ext(img_bytes)
+            parts.append(
+                {
+                    "inlineData": {
+                        "mimeType": mime,
+                        "data": base64.b64encode(img_bytes).decode(),
+                    }
+                }
+            )
+        parts.append({"text": final_prompt})
+
+        data = await self._request(
+            parts,
+            resolution=final_resolution,
+            aspect_ratio=aspect_ratio or aspect_ratio_from_size(size),
+            background=background,
+        )
+        try:
+            all_images = await self._extract_images_with_fallback(data)
+        except Exception as e:
+            logger.error(f"[Gemini] 拆图层响应解析失败: {e}")
+            raise RuntimeError(f"Gemini 响应解析失败: {e}")
+
+        if not all_images:
+            reason = self._build_no_image_reason(data)
+            preview = str(data).replace("\n", " ")[:500]
+            logger.warning("[Gemini] no layer image in response: %s", preview)
+            if reason:
+                raise RuntimeError(f"Gemini 未返回图层图片（{reason}）")
+            raise RuntimeError("Gemini 未返回图层图片")
+
+        t_save = time.perf_counter()
+        saved_paths: list[Path] = []
+        for img_bytes in all_images:
+            saved_paths.append(
+                await self.imgr.save_image(img_bytes, output_format="png")
+            )
+        t_end = time.perf_counter()
+        logger.info(
+            f"[Gemini] 拆图层完成: 图层数={len(saved_paths)}, "
+            f"总耗时={t_end - t_start:.2f}s, 保存={t_end - t_save:.2f}s"
+        )
+        return saved_paths

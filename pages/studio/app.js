@@ -239,8 +239,8 @@ async function viewAsset(id) {
     : "";
   dialog(
     "图片",
-    `<div class="asset-detail"><div class="large-image"><img id="large-image" alt="原图"></div><div><p class="muted">${esc(a.model || a.name || "图片")} · ${a.width} × ${a.height}</p><h3>生成提示词</h3><pre class="prompt-view">${esc(a.prompt || "旧缓存未保存提示词")}</pre><div class="metadata"><span>${esc(a.provider || "")}</span><span>${time(a.created)}</span></div>${cast}</div></div>`,
-    `${button("下载原图", "download", "download", `data-id="${id}"`)}${button("做变体", "shoot-from", "copy", `data-mode="variants" data-id="${id}"`)}${button("仿拍", "shoot-from", "canvas", `data-mode="recreate" data-id="${id}"`)}${button("继续创作", "reuse", "canvas", `data-id="${id}" class="primary"`)}`,
+    `<div class="asset-detail"><div class="large-image ${a.has_alpha ? "has-alpha" : ""}"><img id="large-image" alt="原图"></div><div><p class="muted">${esc(a.model || a.name || "图片")} · ${a.width} × ${a.height}</p><h3>生成提示词</h3><pre class="prompt-view">${esc(a.prompt || "旧缓存未保存提示词")}</pre><div class="metadata"><span>${esc(a.provider || "")}</span><span>${time(a.created)}</span></div>${cast}</div></div>`,
+    `${button("下载原图", "download", "download", `data-id="${id}"`)}${button("拆图层", "shoot-from", "copy", `data-mode="layers" data-id="${id}"`)}${button("做变体", "shoot-from", "copy", `data-mode="variants" data-id="${id}"`)}${button("仿拍", "shoot-from", "canvas", `data-mode="recreate" data-id="${id}"`)}${button("继续创作", "reuse", "canvas", `data-id="${id}" class="primary"`)}`,
   );
   document
     .querySelector(".sheet footer")
@@ -630,7 +630,10 @@ async function act(action, el) {
   if (await library.action(action, el)) return;
   if (await graph.action(action, el)) return;
   if (action === "shoot-run") action = "generate";
-  if (await shoot.action(action, el)) return;
+  if (await shoot.action(action, el)) {
+    if (action === "shoot-decompose") await pollJobs();
+    return;
+  }
   if (action === "page") {
     if (state.page === "providers") readProvider();
     if (state.page === "workspace") await saveCanvas();

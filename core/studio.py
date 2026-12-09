@@ -110,6 +110,7 @@ class Studio:
             "appearance",
             "workspace",
             "generate",
+            "decompose-layers",
             "jobs",
             "cancel",
             "download",
@@ -725,6 +726,262 @@ class Studio:
                 task.add_done_callback(self.tasks.discard)
         return {"task_id": task_id}
 
+    async def submit_decompose_layers(self, body):
+        async with self.lock:
+            manager = self.manager
+            if not manager or not manager.started:
+                raise ValueError("任务队列尚未启动")
+            request_id = request_key(body.get("request_id"))
+            existing = self.store.document("job", request_id)
+            if existing:
+                return {"task_id": existing["task_id"]}
+            asset_id = str(body.get("asset_id") or "").strip()
+            if not asset_id:
+                raise ValueError("请选择需要拆图层的图片")
+            source_path = self.store.asset_path(asset_id)
+            image_bytes = await asyncio.to_thread(source_path.read_bytes)
+            from .image_reference_bridge import validate_inputs
+
+            validate_inputs([image_bytes])
+            if not self.plugin._get_feature("edit").get("enabled", True):
+                raise ValueError("改图功能已关闭")
+            backend = str(body.get("provider") or "").strip() or None
+            if backend and backend not in self.plugin.registry.provider_ids():
+                raise ValueError("所选服务商已不存在")
+            prompt = str(body.get("prompt") or "").strip()
+            if len(prompt) > 4000:
+                raise ValueError("提示词过长")
+            output = parse_output_intent(str(body.get("output") or "").strip())
+            workspace_id = str(body.get("workspace_id") or "").strip()
+            task_id = manager.new_task_id("studio")
+            initial_items = [
+                {
+                    "item_id": "layer-0",
+                    "title": "拆解图层",
+                    "prompt": prompt or "图层拆分",
+                    "state": "queued",
+                }
+            ]
+            record, created = await manager.create_task_record(
+                {
+                    "task_id": task_id,
+                    "task_kind": "studio",
+                    "state": "queued",
+                    "platform_name": "studio",
+                    "umo": "studio",
+                    "scope_hash": "studio",
+                    "request_fingerprint": "studio:" + request_id,
+                    "user_prompt": prompt or "图层拆分",
+                    "effective_prompt": prompt or "图层拆分",
+                    "requested_count": 1,
+                    "items": initial_items,
+                    "mode": "layers",
+                    "notification_state": "not_required",
+                    "ack_state": "confirmed",
+                },
+                reservation=1,
+            )
+            task_id = record["task_id"]
+            try:
+                job_doc = {
+                    "id": request_id,
+                    "task_id": task_id,
+                    "prompt": prompt or "图层拆分",
+                    "created": time.time(),
+                    "workspace_id": workspace_id,
+                    "workflow": "layers",
+                    "count": 1,
+                    "source_asset": asset_id,
+                    "request": {
+                        "workflow": "layers",
+                        "asset_id": asset_id,
+                        "prompt": prompt,
+                        "provider": backend or "",
+                        "output": str(body.get("output") or "").strip(),
+                        "workspace_id": workspace_id,
+                    },
+                }
+                saved_job = self.store.save_document("job", job_doc)
+                paths, manifest = (
+                    await manager.spool_inputs(task_id, [image_bytes])
+                    if created
+                    else ((), [])
+                )
+                if created:
+                    await manager.transition(
+                        task_id,
+                        "queued",
+                        {
+                            "studio_snapshot": {
+                                "paths": list(paths),
+                                "manifest": manifest,
+                                "cast": [],
+                                "asset_ids": [asset_id],
+                                "backend": backend,
+                                "body": {
+                                    "prompt": prompt or "图层拆分",
+                                    "output": str(body.get("output") or "").strip(),
+                                    "workflow": "layers",
+                                    "source_asset": asset_id,
+                                    "workspace_id": workspace_id,
+                                },
+                            }
+                        },
+                    )
+            except BaseException:
+                if created:
+                    await manager.transition(
+                        task_id, "failed", {"error": "任务输入保存失败, 尚未请求模型"}
+                    )
+                raise
+
+            if created:
+                edit = self.plugin.edit
+                registry = self.plugin.registry
+
+                async def run():
+                    token = capture_context.set(
+                        {
+                            "job_id": task_id,
+                            "skip_auto_capture": True,
+                            "workflow": "layers",
+                            "source_asset": asset_id,
+                            "workspace_id": workspace_id,
+                        }
+                    )
+                    try:
+
+                        async def call():
+                            await manager.transition(task_id, "running")
+                            await manager.update_item(
+                                task_id, "layer-0", {"state": "running"}
+                            )
+                            inputs = await manager.read_spooled_inputs(paths, manifest)
+                            return await edit.decompose_layers(
+                                inputs,
+                                prompt=prompt,
+                                backend=backend,
+                                output_intent=output,
+                            )
+
+                        layer_paths = await asyncio.wait_for(
+                            manager.run_provider(task_id, call), 7200
+                        )
+                        if manager.is_cancelled(task_id):
+                            raise asyncio.CancelledError
+
+                        used_provider = backend or (
+                            edit.get_layer_decomposition_backends()[0]
+                            if hasattr(edit, "get_layer_decomposition_backends")
+                            and edit.get_layer_decomposition_backends()
+                            else ""
+                        )
+                        model_name = ""
+                        if used_provider:
+                            try:
+                                model_name = registry.get(used_provider).get(
+                                    "model", ""
+                                )
+                            except Exception:
+                                model_name = ""
+
+                        layer_items = []
+                        asset_ids = []
+                        total = len(layer_paths)
+                        for idx, lp in enumerate(layer_paths):
+                            p = Path(lp)
+                            blob = await asyncio.to_thread(p.read_bytes)
+                            role = "background" if idx == 0 else "foreground"
+                            asset = await asyncio.to_thread(
+                                self.store.add_image,
+                                blob,
+                                kind="history",
+                                metadata={
+                                    "name": f"layer_{idx:02d}",
+                                    "prompt": prompt or "图层拆分",
+                                    "provider": used_provider,
+                                    "model": model_name,
+                                    "mode": "layers",
+                                    "workflow": "layers",
+                                    "source_asset": asset_id,
+                                    "parent_assets": [asset_id],
+                                    "workspace_id": workspace_id,
+                                    "job_id": task_id,
+                                    "layer_index": idx,
+                                    "layer_count": total,
+                                    "layer_role": role,
+                                },
+                            )
+                            has_alpha = bool(asset.get("has_alpha"))
+                            title = (
+                                f"图层 {idx} · 背景底图"
+                                if idx == 0 and not has_alpha
+                                else f"图层 {idx} · 透明元素"
+                                if has_alpha
+                                else f"图层 {idx}"
+                            )
+                            asset_ids.append(asset["id"])
+                            layer_items.append(
+                                {
+                                    "item_id": f"layer-{idx}",
+                                    "title": title,
+                                    "prompt": prompt or "图层拆分",
+                                    "state": "completed",
+                                    "image_generated": True,
+                                    "asset_id": asset["id"],
+                                    "result_name": p.name,
+                                    "layer_index": idx,
+                                    "has_alpha": has_alpha,
+                                }
+                            )
+
+                        try:
+                            fresh_job = self.store.document("job", request_id) or saved_job
+                            fresh_job["count"] = len(asset_ids)
+                            self.store.save_document("job", fresh_job)
+                        except Exception:
+                            pass
+
+                        await manager.transition(
+                            task_id,
+                            "completed",
+                            {
+                                "requested_count": len(asset_ids),
+                                "items": layer_items,
+                                "image_generated": bool(asset_ids),
+                                "gallery_asset_id": asset_ids[0] if asset_ids else "",
+                                "gallery_asset_ids": asset_ids,
+                            },
+                        )
+                    except asyncio.CancelledError:
+                        await manager.transition(
+                            task_id,
+                            "cancelled",
+                            {"error": "已停止等待; 已发送的请求可能仍计费"},
+                        )
+                    except Exception as exc:
+                        if not manager.is_cancelled(task_id):
+                            err_text = BackgroundImageTaskManager.sanitize_error(exc)
+                            await manager.update_item(
+                                task_id,
+                                "layer-0",
+                                {"state": "failed", "error": err_text},
+                                release_if_terminal=True,
+                            )
+                            await manager.transition(
+                                task_id,
+                                "failed",
+                                {"error": err_text},
+                            )
+                    finally:
+                        capture_context.reset(token)
+
+                task = manager.start_worker(task_id, run)
+                if task:
+                    self.tasks.add(task)
+                    task.add_done_callback(self.tasks.discard)
+            return {"task_id": task_id}
+
     async def handle(self, action, *, reference_id=None):
         from astrbot.api.web import request, json_response, file_response
 
@@ -746,6 +1003,7 @@ class Studio:
                 "appearance",
                 "workspace",
                 "generate",
+                "decompose-layers",
                 "cancel",
                 "models",
                 "crop",
@@ -968,6 +1226,8 @@ class Studio:
             elif action == "generate":
                 async with self.lock:
                     result = await self.submit(body)
+            elif action == "decompose-layers":
+                result = await self.submit_decompose_layers(body)
             elif action == "plan":
                 if request.method == "POST":
                     async with self.lock:
@@ -1005,6 +1265,8 @@ class Studio:
                                         "state",
                                         "asset_id",
                                         "error",
+                                        "layer_index",
+                                        "has_alpha",
                                     )
                                     if k in s
                                     and (k != "asset_id" or self.store.available(s[k]))

@@ -66,27 +66,46 @@ class StudioStore:
             fmt = source.format
             oriented = ImageOps.exif_transpose(source)
             width, height = oriented.size
-            thumb = oriented.convert("RGB")
-            preview = thumb.copy()
-            preview.thumbnail((2048, 2048))
-            preview_buffer = io.BytesIO()
-            preview.save(preview_buffer, "JPEG", quality=92)
-            thumb.thumbnail((640, 640))
-            buf = io.BytesIO()
-            thumb.save(buf, "JPEG", quality=85)
+            has_alpha = False
+            if "A" in oriented.getbands():
+                alpha_extrema = oriented.getchannel("A").getextrema()
+                has_alpha = bool(alpha_extrema and alpha_extrema[0] < 255)
+            elif oriented.mode == "P" and "transparency" in oriented.info:
+                rgba_check = oriented.convert("RGBA")
+                alpha_extrema = rgba_check.getchannel("A").getextrema()
+                has_alpha = bool(alpha_extrema and alpha_extrema[0] < 255)
+            if has_alpha:
+                thumb = oriented.convert("RGBA")
+                preview = thumb.copy()
+                preview.thumbnail((2048, 2048))
+                preview_buffer = io.BytesIO()
+                preview.save(preview_buffer, "PNG", optimize=True)
+                thumb.thumbnail((640, 640))
+                buf = io.BytesIO()
+                thumb.save(buf, "PNG", optimize=True)
+            else:
+                thumb = oriented.convert("RGB")
+                preview = thumb.copy()
+                preview.thumbnail((2048, 2048))
+                preview_buffer = io.BytesIO()
+                preview.save(preview_buffer, "JPEG", quality=92)
+                thumb.thumbnail((640, 640))
+                buf = io.BytesIO()
+                thumb.save(buf, "JPEG", quality=85)
         digest = hashlib.sha256(blob).hexdigest()
         ext = {"PNG": "png", "JPEG": "jpg", "WEBP": "webp", "GIF": "gif"}[fmt]
+        thumb_ext = "png" if has_alpha else "jpg"
         path = self.media / f"{digest}.{ext}"
         if not path.exists():
             temp = self.media / f".{uuid.uuid4().hex}.tmp"
             temp.write_bytes(blob)
             temp.replace(path)
-        thumbnail = self.media / f"{digest}.thumb.jpg"
+        thumbnail = self.media / f"{digest}.thumb.{thumb_ext}"
         if not thumbnail.exists():
             temp = self.media / f".{uuid.uuid4().hex}.tmp"
             temp.write_bytes(buf.getvalue())
             temp.replace(thumbnail)
-        preview_path = self.media / f"{digest}.preview.jpg"
+        preview_path = self.media / f"{digest}.preview.{thumb_ext}"
         if not preview_path.exists():
             temp = self.media / f".{uuid.uuid4().hex}.tmp"
             temp.write_bytes(preview_buffer.getvalue())
@@ -98,6 +117,7 @@ class StudioStore:
             "kind": kind,
             "width": width,
             "height": height,
+            "has_alpha": has_alpha,
             "bytes": len(blob),
             "file": path.name,
             "created": time.time(),
@@ -204,16 +224,26 @@ class StudioStore:
     def asset_path(self, asset_id, *, thumbnail=False):
         a = self.asset(asset_id)
         suffix = "preview" if thumbnail == "preview" else "thumb"
-        p = self.media / (f"{a['sha256']}.{suffix}.jpg" if thumbnail else a["file"])
+        thumb_ext = "png" if a.get("has_alpha") else "jpg"
+        p = self.media / (
+            f"{a['sha256']}.{suffix}.{thumb_ext}" if thumbnail else a["file"]
+        )
         if thumbnail == "preview" and not p.exists():
             original = self.media / a["file"]
             if original.parent.resolve() != self.media.resolve():
                 raise ValueError("图片路径无效")
             with Image.open(original) as source:
-                preview = ImageOps.exif_transpose(source).convert("RGB")
-                preview.thumbnail((2048, 2048))
-                temp = self.media / f".{uuid.uuid4().hex}.tmp"
-                preview.save(temp, "JPEG", quality=92)
+                transposed = ImageOps.exif_transpose(source)
+                if a.get("has_alpha"):
+                    preview = transposed.convert("RGBA")
+                    preview.thumbnail((2048, 2048))
+                    temp = self.media / f".{uuid.uuid4().hex}.tmp"
+                    preview.save(temp, "PNG", optimize=True)
+                else:
+                    preview = transposed.convert("RGB")
+                    preview.thumbnail((2048, 2048))
+                    temp = self.media / f".{uuid.uuid4().hex}.tmp"
+                    preview.save(temp, "JPEG", quality=92)
                 temp.replace(p)
         if p.parent.resolve() != self.media.resolve() or not p.is_file():
             raise ValueError("原图文件不可用")
@@ -377,6 +407,8 @@ class StudioStore:
                         a["file"],
                         a["sha256"] + ".thumb.jpg",
                         a["sha256"] + ".preview.jpg",
+                        a["sha256"] + ".thumb.png",
+                        a["sha256"] + ".preview.png",
                     ):
                         path = self.media / name
                         if path.parent.resolve() != self.media.resolve():
@@ -433,6 +465,8 @@ class StudioStore:
                     a["file"],
                     a["sha256"] + ".thumb.jpg",
                     a["sha256"] + ".preview.jpg",
+                    a["sha256"] + ".thumb.png",
+                    a["sha256"] + ".preview.png",
                 ):
                     path = self.media / name
                     if path.parent.resolve() != self.media.resolve():

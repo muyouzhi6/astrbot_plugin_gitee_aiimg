@@ -229,3 +229,98 @@ test("new reference content uses a new asset cache entry", async (t) => {
   assert.equal(await assetURL("ref_new_content"), "data:ref_new_content");
   assert.deepEqual(seen, ["ref_old_content", "ref_new_content"]);
 });
+
+test("layer decomposition submits durable job and imports aligned stack to canvas", async (t) => {
+  const previousWindow = globalThis.window;
+  const previousDocument = globalThis.document;
+  const toast = { classList: { add() {}, remove() {} }, textContent: "" };
+  globalThis.document = {
+    querySelector: (selector) => (selector === "#toast" ? toast : null),
+  };
+  const oldRAF = globalThis.requestAnimationFrame;
+  globalThis.requestAnimationFrame = (fn) => fn();
+  t.mock.method(globalThis, "setTimeout", () => 0);
+  t.after(() => {
+    globalThis.window = previousWindow;
+    globalThis.document = previousDocument;
+    globalThis.requestAnimationFrame = oldRAF;
+  });
+
+  let posted = null;
+  globalThis.window = {
+    AstrBotPluginPage: {
+      ready: async () => ({}),
+      apiPost: async (path, body) => {
+        posted = { path, body };
+        return { ok: true, data: { task_id: "job_layers_1" } };
+      },
+      apiGet: async (_, params) => ({
+        ok: true,
+        data: {
+          asset: {
+            id: params.id,
+            width: 864,
+            height: 1152,
+            has_alpha: params.id !== "layer_bg",
+          },
+          data_url: "data:image/png;base64,AA==",
+        },
+      }),
+    },
+  };
+  await ready();
+
+  const canvas = new Canvas({ id: "ws1", layers: [] }, () => {});
+  const state = {
+    prompt: "只拆人物与背景",
+    output: "2K",
+    generationProvider: "nb3",
+    jobs: [
+      {
+        task_id: "job_layers_1",
+        workspace_id: "ws1",
+        workflow: "layers",
+        state: "completed",
+        items: [
+          { item_id: "layer-0", asset_id: "layer_bg", state: "completed", has_alpha: false },
+          { item_id: "layer-1", asset_id: "layer_fg", state: "completed", has_alpha: true },
+        ],
+      },
+    ],
+  };
+  const workspace = createWorkspace({
+    state,
+    getCanvas: () => canvas,
+    render() {},
+    shell() {},
+    changed() {},
+    saveCanvas: async () => {},
+    picker() {},
+    viewAsset() {},
+  });
+  workspace.restore({
+    id: "ws1",
+    layers: [],
+    shoot: { mode: "layers", source: "src_img", view: "board" },
+  });
+
+  await workspace.action("shoot-decompose", {});
+  assert.equal(posted.path, "studio/decompose-layers");
+  assert.equal(posted.body.asset_id, "src_img");
+  assert.equal(posted.body.workspace_id, "ws1");
+  assert.equal(workspace.capture().group, "job_layers_1");
+
+  const importBtn = { dataset: { job: "job_layers_1" }, disabled: false };
+  await workspace.action("shoot-import-layers", importBtn);
+  assert.equal(workspace.capture().view, "canvas");
+  assert.equal(canvas.doc.layers.length, 2);
+  assert.equal(canvas.doc.layers[0].x, canvas.doc.layers[1].x);
+  assert.equal(canvas.doc.layers[0].y, canvas.doc.layers[1].y);
+  assert.equal(canvas.doc.layers[0].width, canvas.doc.layers[1].width);
+  assert.equal(canvas.doc.layers[0].height, canvas.doc.layers[1].height);
+  assert.equal(canvas.doc.layers[0].has_alpha, false);
+  assert.equal(canvas.doc.layers[1].has_alpha, true);
+
+  canvas.undo();
+  assert.equal(canvas.doc.layers.length, 0);
+});
