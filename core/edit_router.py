@@ -120,6 +120,7 @@ class EditRouter:
         chain_override: list | None = None,
         infer_source_aspect: bool = True,
         require_ordered_references: bool = False,
+        reference_labels: list[str] | None = None,
     ) -> Path:
         feature = self._feature_conf()
         if not bool(feature.get("enabled", True)):
@@ -221,6 +222,11 @@ class EditRouter:
                         in inspect.signature(edit_fn).parameters
                     ):
                         output_kwargs["require_ordered_references"] = True
+                    if (
+                        reference_labels
+                        and "reference_labels" in inspect.signature(edit_fn).parameters
+                    ):
+                        output_kwargs["reference_labels"] = list(reference_labels)
                     if isinstance(backend_obj, GiteeEditBackend):
                         result = await backend_obj.edit(
                             prompt, images, task_types=final_task_types

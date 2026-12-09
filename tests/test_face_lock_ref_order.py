@@ -150,3 +150,87 @@ async def test_gemini_edit_preserves_single_line_strict_prefix_body():
     assert body in last_text
     assert last_text.split("\n")[0].startswith("严格保持每位人物")
     assert last_text.split("\n")[-1].startswith("再次强调：每位人物")
+
+
+@pytest.mark.asyncio
+async def test_gemini_edit_places_custom_reference_labels_next_to_each_image():
+    helper = _load(
+        "gemini_edit_auth_helper4", ROOT / "tests" / "test_gemini_edit_auth_headers.py"
+    )
+    mod = helper._load_module()
+    backend = mod.GeminiEditBackend(
+        imgr=object(), settings={"api_keys": ["k"], "api_url": "https://x"}
+    )
+    backend._request = AsyncMock(side_effect=RuntimeError("stop"))
+    jpeg = b"\xff\xd8\xff\xe0" + b"0" * 32
+    labels = [
+        "Reference image 1 (参考图 1) — Person 1 (吱吱) face & identity reference only:",
+        "Reference image 2 (参考图 2) — Person 2 (木有知) face & identity reference only:",
+    ]
+    with pytest.raises(RuntimeError):
+        await backend.edit(
+            "客厅合影",
+            [jpeg, jpeg],
+            resolution="2K",
+            reference_labels=labels,
+        )
+    parts = backend._request.call_args.args[0]
+    assert parts[0] == {"text": labels[0]}
+    assert "inlineData" in parts[1]
+    assert parts[2] == {"text": labels[1]}
+    assert "inlineData" in parts[3]
+    assert "客厅合影" in parts[4]["text"]
+
+
+def test_build_reference_labels_covers_characters_targets_objects_and_native():
+    bridge = _load(
+        "image_reference_bridge_under_test", ROOT / "core" / "image_reference_bridge.py"
+    )
+    cast = [
+        {"id": "bot-1", "name": "吱吱", "actor": 1},
+        {"id": "user-1", "name": "木有知", "actor": 2},
+    ]
+    sources = [
+        {"character_id": "bot-1", "character_name": "吱吱", "actor": 1, "role": "subject"},
+        {"character_id": "user-1", "character_name": "木有知", "actor": 2, "role": "subject"},
+        {"id": "ca_cloth", "role": "clothing"},
+        {"id": "ca_cat", "role": "object"},
+    ]
+    labels = bridge.build_reference_labels(
+        sources,
+        5,
+        reference_targets=["me", ""],
+        cast=cast,
+        aliases=["self", "me"],
+    )
+    assert len(labels) == 5
+    assert "Person 1 (吱吱)" in labels[0]
+    assert "Person 2 (木有知)" in labels[1]
+    assert "Clothing reference only for Person 2 (木有知)" in labels[2]
+    assert "Exact animal/object subject" in labels[3]
+    assert "do not replace bound faces" in labels[4]
+
+
+def test_compose_inputs_skip_character_notes_avoids_duplicate_identity_lines():
+    bridge = _load(
+        "image_reference_bridge_under_test2", ROOT / "core" / "image_reference_bridge.py"
+    )
+    selection = bridge.ReferenceSelection(
+        images=(b"p1", b"p2"),
+        sources=(
+            {"character_id": "c1", "character_name": "吱吱", "actor": 1, "role": "subject"},
+            {"character_id": "c2", "character_name": "木有知", "actor": 2, "role": "subject"},
+        ),
+    )
+    imgs_plain, note_plain = bridge.compose_inputs(
+        selection, [], skip_character_notes=True
+    )
+    assert imgs_plain == [b"p1", b"p2"]
+    assert note_plain == ""
+
+    imgs_extra, note_extra = bridge.compose_inputs(
+        selection, [b"pose-ref"], skip_character_notes=True
+    )
+    assert imgs_extra == [b"p1", b"p2", b"pose-ref"]
+    assert "专属身份图" not in note_extra
+    assert "参考图 3：用户随消息附带的参考图" in note_extra

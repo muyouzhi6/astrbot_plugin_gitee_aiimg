@@ -1041,10 +1041,15 @@ class OpenAIChatImageBackend:
         images: list[bytes],
         *,
         image_urls: list[str] | None = None,
+        reference_labels: list[str] | None = None,
     ) -> list[dict]:
         # Reference images first, instruction text last.
         parts: list[dict] = []
         for idx, img_bytes in enumerate(images):
+            if reference_labels and idx < len(reference_labels):
+                label = str(reference_labels[idx] or "").strip()
+                if label:
+                    parts.append({"type": "text", "text": label})
             if image_urls is not None:
                 if idx >= len(image_urls):
                     raise RuntimeError("image_urls 数量少于输入图片数量")
@@ -1911,6 +1916,7 @@ class OpenAIChatImageBackend:
         resolution: str | None = None,
         aspect_ratio: str | None = None,
         extra_body: dict | None = None,
+        reference_labels: list[str] | None = None,
     ) -> Path:
         if not self.supports_edit:
             raise RuntimeError("该后端不支持改图/图生图（chat 模式）")
@@ -1955,6 +1961,7 @@ class OpenAIChatImageBackend:
                 ),
                 images,
                 image_urls=prefetched_image_urls,
+                reference_labels=reference_labels,
             )
             try:
                 refs, videos, debug_snippet = await self._run_chat_request_with_retries(
@@ -1998,6 +2005,7 @@ class OpenAIChatImageBackend:
             ),
             images,
             image_urls=prefetched_image_urls,
+            reference_labels=reference_labels,
         )
 
         async def request_edit(parts_payload: list[dict], *, input_mode: str) -> object:

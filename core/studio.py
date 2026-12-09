@@ -17,6 +17,8 @@ import httpx
 from .background_tasks import BackgroundImageTaskManager
 from .draw_service import ImageDrawService
 from .edit_router import EditRouter
+from .face_lock import face_lock_for_cast
+from .image_reference_bridge import build_reference_labels
 from .output_spec import parse_output_intent
 from .provider_registry import ProviderRegistry
 from .studio_capture import capture_context
@@ -393,9 +395,11 @@ class Studio:
             return {"task_id": prior["task_id"]}
         body, shots = self.workflows.generation(body)
         images, portrait_note, cast = [], "", []
+        portrait_sources = ()
         ids = body.get("characters", [])
         if portrait:
             selection, portrait_note, cast = portrait
+            portrait_sources = selection.sources
             images.extend(selection.images)
         elif ids:
             life = await self.plugin._get_life_context_without_llm()
@@ -410,6 +414,7 @@ class Studio:
                 life_context=life,
                 administrator=True,
             )
+            portrait_sources = selection.sources
             images.extend(selection.images)
         asset_ids = body.get("assets", [])
         if not isinstance(asset_ids, list) or len(asset_ids) + len(images) > 8:
@@ -418,6 +423,7 @@ class Studio:
             images.append(
                 await asyncio.to_thread(self.store.asset_path(asset_id).read_bytes)
             )
+        extra_sources = []
         if cast and asset_ids:
             roles = body.get("asset_roles") or ["background"] * len(asset_ids)
             if (
@@ -437,8 +443,9 @@ class Studio:
                 )
             ):
                 raise ValueError("参考图用途与图片数量不匹配")
+            extra_sources = [{"role": r} for r in roles]
             portrait_note += "\n" + targeted_reference_note(
-                [{"role": r} for r in roles],
+                extra_sources,
                 body.get("asset_targets"),
                 cast,
                 ids,
@@ -448,6 +455,17 @@ class Studio:
         from .image_reference_bridge import validate_inputs
 
         validate_inputs(images)
+        reference_labels = (
+            build_reference_labels(
+                list(portrait_sources) + extra_sources,
+                len(images),
+                reference_targets=body.get("asset_targets"),
+                cast=cast,
+                aliases=ids,
+            )
+            if cast
+            else []
+        )
         mode = "edit" if images else "text"
         feature = "edit" if images else "draw"
         if not self.plugin._get_feature(feature).get("enabled", True):
@@ -455,21 +473,36 @@ class Studio:
         backend = str(body.get("provider") or "") or None
         if backend and backend not in self.plugin.registry.provider_ids():
             raise ValueError("所选服务商已不存在")
-        specs = [
-            {
-                "item_id": f"image-{i + 1}",
-                "title": s["title"],
-                "prompt": s["prompt"],
-                "effective_prompt": s["prompt"]
+        specs = []
+        for i, s in enumerate(shots):
+            ep = (
+                s["prompt"]
                 + ("\n\n" + portrait_note if portrait_note else "")
-                + ("\n" + body["workflow_note"] if body.get("workflow_note") else ""),
-                "state": "queued",
-            }
-            for i, s in enumerate(shots)
-        ]
+                + ("\n" + body["workflow_note"] if body.get("workflow_note") else "")
+            )
+            if cast:
+                ep = face_lock_for_cast(ep, cast)
+            specs.append(
+                {
+                    "item_id": f"image-{i + 1}",
+                    "title": s["title"],
+                    "prompt": s["prompt"],
+                    "effective_prompt": ep,
+                    "state": "queued",
+                }
+            )
         output = parse_output_intent(str(body.get("output") or ""))
         return await self.enqueue(
-            body, request_id, images, cast, asset_ids, specs, backend, mode, output
+            body,
+            request_id,
+            images,
+            cast,
+            asset_ids,
+            specs,
+            backend,
+            mode,
+            output,
+            reference_labels=reference_labels,
         )
 
     async def retry(self, body):
@@ -513,10 +546,22 @@ class Studio:
             snapshot["backend"],
             record["mode"],
             parse_output_intent(original.get("output") or ""),
+            reference_labels=snapshot.get("reference_labels"),
         )
 
     async def enqueue(
-        self, body, request_id, images, cast, asset_ids, specs, backend, mode, output
+        self,
+        body,
+        request_id,
+        images,
+        cast,
+        asset_ids,
+        specs,
+        backend,
+        mode,
+        output,
+        *,
+        reference_labels=None,
     ):
         manager = self.manager
         prompt = body["prompt"]
@@ -587,6 +632,7 @@ class Studio:
                             "cast": cast,
                             "asset_ids": asset_ids,
                             "backend": backend,
+                            "reference_labels": list(reference_labels or []),
                             "body": {
                                 k: body.get(k)
                                 for k in (
@@ -643,6 +689,11 @@ class Studio:
                                         backend=backend,
                                         output_intent=output,
                                         require_ordered_references=len(inputs) > 1,
+                                        **(
+                                            {"reference_labels": list(reference_labels)}
+                                            if reference_labels
+                                            else {}
+                                        ),
                                     )
                                 return await draw.generate(
                                     spec["effective_prompt"],

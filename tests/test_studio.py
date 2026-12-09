@@ -1119,3 +1119,140 @@ async def test_character_catalog_reminds_llm_to_pass_reference_image_ids(runtime
     await plugin.inject_character_catalog(_Event(), req)
     assert "reference_image_ids" in req.system_prompt
     assert "reference_roles" in req.system_prompt
+
+
+def test_character_note_trims_leaked_other_outfit_and_full_day_schedule(runtime):
+    from datetime import datetime
+
+    _, _, chars, _, studio = runtime
+    bot = character(studio.store, "吱吱", "red", "bot")
+    user = character(studio.store, "木有知", "blue")
+    leaked_outfit = (
+        "吱吱穿炭黑色大廓形斜肩针织毛衣配酒红咬唇妆，光腿赤脚。"
+        "木有知今日穿搭以清甜温柔为主，浅米白色真丝吊带裙配针织开衫。"
+    )
+    full_schedule = (
+        "09:30-10:30 主卧自然醒来吃早饭。\n"
+        "12:00-13:30 在客厅沙发休息。\n"
+        "17:30-20:00 穿毛呢大衣外出吃粤式打边炉。\n"
+        "21:30-23:30 回家吃草莓敷面膜。"
+    )
+    _, note, cast = chars.resolve_characters(
+        studio.store,
+        ["self", "me"],
+        ["", "浅米白色吊带裙"],
+        sender="user",
+        scope="chat",
+        bot_id="bot",
+        life_context={"outfit": leaked_outfit, "schedule": full_schedule},
+    )
+    assert bot["id"] not in note
+    assert user["id"] not in note
+    assert '"outfit_source"' not in note
+    assert "木有知今日穿搭" not in note
+    assert "浅米白色吊带裙" in note
+    assert "炭黑色大廓形斜肩针织毛衣" in note
+    slot_noon = chars._extract_relevant_schedule(
+        full_schedule, now=datetime(2026, 12, 9, 12, 25)
+    )
+    assert "客厅沙发" in slot_noon
+    assert "粤式打边炉" not in slot_noon
+    assert "敷面膜" not in slot_noon
+    assert len(cast) == 2
+
+
+@pytest.mark.asyncio
+async def test_character_batch_children_use_lean_contract_and_reference_labels(
+    runtime, monkeypatch
+):
+    main, _, _, plugin, studio = runtime
+    bot = character(studio.store, "吱吱", "red", "bot")
+    character(studio.store, "木有知", "blue")
+    plugin._get_life_context_without_llm = AsyncMock(
+        return_value={
+            "outfit": (
+                "吱吱穿炭黑色斜肩针织毛衣，微卷长发，傍晚穿毛呢大衣。"
+                "木有知今日穿搭为浅米白色真丝吊带裙。"
+            ),
+            "schedule": (
+                "09:30-10:30 主卧自然醒。\n"
+                "12:00-13:30 客厅午休。\n"
+                "17:30-20:00 粤式打边炉晚餐。\n"
+                "21:30-23:30 敷面膜睡觉。"
+            ),
+        }
+    )
+    manager = main.BackgroundImageTaskManager(studio.store.root / "lean-batch-test")
+    await manager.start()
+    workers, provider_calls, planner_inputs = [], [], []
+    monkeypatch.setattr(
+        manager, "start_worker", lambda task_id, factory: workers.append(factory)
+    )
+    plugin._background_manager_for_event = lambda e: manager
+    plugin._build_background_delivery_target = AsyncMock(return_value=_target(main))
+    plugin.debouncer = SimpleNamespace(
+        llm_tool_is_duplicate=lambda *a: False, hit=lambda *a: False
+    )
+    monkeypatch.setattr(main, "get_images_from_event", AsyncMock(return_value=[]))
+    plugin._image_segs_to_bytes = AsyncMock(return_value=[])
+    plugin._describe_spooled_objects = AsyncMock(return_value=("", "not_needed"))
+    plugin._send_background_image_once = AsyncMock(return_value=_Event())
+    plugin._wait_for_background_ack = AsyncMock()
+    plugin._wait_background_send_gate = AsyncMock()
+    plugin._dispatch_background_completion = AsyncMock()
+    plugin._save_last_image_task_meta = AsyncMock()
+    plugin._signal_llm_tool_failure = AsyncMock()
+
+    async def fake_plan(**kwargs):
+        planner_inputs.append(kwargs["user_prompt"])
+        return [
+            main.PlannedPromptItem(
+                title=f"镜头{i}",
+                prompt=f"周三中午客厅，人物 1 (吱吱) 黑长直发穿炭黑斜肩毛衣，人物 2 (木有知) 穿米白吊带裙，姿态 {i}",
+                variation_focus=["pose"],
+                aspect_ratio="3:4" if i == 1 else "4:3",
+            )
+            for i in (1, 2)
+        ]
+
+    plugin._plan_batch_prompt_items = fake_plan
+
+    async def edit(prompt, images, **kwargs):
+        provider_calls.append((prompt, list(images), dict(kwargs)))
+        return studio.store.asset_path(bot["looks"][0]["assets"][0])
+
+    plugin.edit = SimpleNamespace(edit=edit)
+    event = _Event()
+    event.message_str = "拍2张我们俩客厅合照，黑长直发"
+    try:
+        result = await plugin.aiimg_batch_generate(
+            event,
+            prompt="周三中午客厅亲密合照，黑长直发",
+            count=2,
+            mode="edit",
+            character_ids=["self", "me"],
+            character_outfits=["", "浅米白色吊带裙"],
+        )
+        task_id = json.loads(result.content[0].text)["task_id"]
+        assert len(workers) == 1
+        await workers[0]()
+        task = await manager.get_task(task_id)
+        assert task["state"] == "completed"
+        assert len(planner_inputs) == 1
+        assert "炭黑色斜肩针织毛衣" in planner_inputs[0]
+        assert len(provider_calls) == 2
+        for prompt, images, kwargs in provider_calls:
+            assert len(images) == 2
+            assert len(prompt) < 600
+            assert "微卷长发" not in prompt
+            assert "毛呢大衣" not in prompt
+            assert "粤式打边炉" not in prompt
+            assert "敷面膜" not in prompt
+            assert "专属身份图" not in prompt
+            assert bot["id"] not in prompt
+            labels = kwargs.get("reference_labels")
+            assert isinstance(labels, list) and len(labels) == 2
+            assert "Person 1 (吱吱)" in labels[0]
+            assert "Person 2 (木有知)" in labels[1]
+    finally:
+        await manager.close()

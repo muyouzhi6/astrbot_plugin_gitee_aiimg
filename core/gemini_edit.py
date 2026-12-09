@@ -769,6 +769,7 @@ class GeminiEditBackend:
         size: str | None = None,
         resolution: str | None = None,
         aspect_ratio: str | None = None,
+        reference_labels: list[str] | None = None,
         **_,
     ) -> Path:
         """
@@ -777,6 +778,7 @@ class GeminiEditBackend:
         Args:
             prompt: 提示词
             images: 图片字节列表
+            reference_labels: 可选的每张参考图紧邻锚定说明
 
         Returns:
             生成图片的本地路径
@@ -798,7 +800,7 @@ class GeminiEditBackend:
 
         lock_start, body, lock_end = split_face_lock(prompt)
         final_prompt = (
-            f"Follow the requested edit or composition using the attached reference images in their numbered order: {body}. "
+            f"Follow the requested edit or composition using the attached reference images in their numbered order:\n{body}\n"
             f"Generate a high quality {final_resolution} resolution image. "
             f"Output the transformed image directly."
         )
@@ -806,11 +808,17 @@ class GeminiEditBackend:
             # Keep face-preservation lines at the very start and end.
             final_prompt = f"{lock_start}\n{final_prompt}\n{lock_end}"
 
-        # Reference images go first so the model anchors identity before reading
-        # the (often long) instruction text.
+        # Reference images go first with explicit per-image identity/role labels
+        # so the model anchors each visual subject before reading instructions.
         parts: list[dict] = []
         for index, img_bytes in enumerate(images, start=1):
-            parts.append({"text": f"Reference image {index} (参考图 {index}):"})
+            custom_label = (
+                str(reference_labels[index - 1]).strip()
+                if reference_labels and index - 1 < len(reference_labels)
+                else ""
+            )
+            label = custom_label or f"Reference image {index} (参考图 {index}):"
+            parts.append({"text": label})
             mime, _ = guess_image_mime_and_ext(img_bytes)
             parts.append(
                 {

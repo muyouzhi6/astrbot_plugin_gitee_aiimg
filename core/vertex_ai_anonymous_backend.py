@@ -151,10 +151,22 @@ class VertexAIAnonymousBackend:
             b64, output_format=self.settings.output_format
         )
 
-    async def edit(self, prompt: str, images: list[bytes], **kwargs) -> Path:
+    async def edit(
+        self,
+        prompt: str,
+        images: list[bytes],
+        *,
+        reference_labels: list[str] | None = None,
+        **kwargs,
+    ) -> Path:
         if not images:
             raise ValueError("At least one image is required")
-        out = await self._generate_images(prompt, image_bytes_list=images, **kwargs)
+        out = await self._generate_images(
+            prompt,
+            image_bytes_list=images,
+            reference_labels=reference_labels,
+            **kwargs,
+        )
         if not out:
             raise RuntimeError("Vertex AI Anonymous did not return image data")
         mime, b64 = out[0]
@@ -171,6 +183,7 @@ class VertexAIAnonymousBackend:
         size: str | None = None,
         resolution: str | None = None,
         aspect_ratio: str | None = None,
+        reference_labels: list[str] | None = None,
     ) -> list[tuple[str, str]]:
         recaptcha_token = await self._get_recaptcha_token()
         if not recaptcha_token:
@@ -184,6 +197,7 @@ class VertexAIAnonymousBackend:
             size=size,
             resolution=resolution,
             aspect_ratio=aspect_ratio,
+            reference_labels=reference_labels,
         )
         for attempt in range(max(1, self.settings.max_retries)):
             body["variables"]["recaptchaToken"] = recaptcha_token
@@ -237,9 +251,14 @@ class VertexAIAnonymousBackend:
         size: str | None,
         resolution: str | None,
         aspect_ratio: str | None = None,
+        reference_labels: list[str] | None = None,
     ) -> dict[str, Any]:
         parts: list[dict[str, Any]] = []
-        for img in image_bytes_list or []:
+        for idx, img in enumerate(image_bytes_list or []):
+            if reference_labels and idx < len(reference_labels):
+                label = str(reference_labels[idx] or "").strip()
+                if label:
+                    parts.append({"text": label})
             mime, _ext = guess_image_mime_and_ext(img)
             parts.append(
                 {

@@ -76,6 +76,7 @@ from .core.image_reference_bridge import (
     RECEIPT_KEY,
     REFERENCE_KEY,
     ReferenceSelection,
+    build_reference_labels,
     compose_inputs,
     resolve_selection,
     single_event_image_call,
@@ -3636,10 +3637,40 @@ class GiteeAIImagePlugin(Star):
         self.studio.store.save_document("appearance", {**current, "look": name})
         yield event.plain_result(f"本会话已切换为 {name}")
 
+    def _resolve_reference_labels(
+        self,
+        event: AstrMessageEvent | None,
+        selection: ReferenceSelection | None,
+        image_count: int,
+        *,
+        identity_count: int = 0,
+    ) -> list[str]:
+        sources = selection.sources if selection else ()
+        if not sources and identity_count <= 0:
+            return []
+        labels = build_reference_labels(
+            sources,
+            image_count,
+            identity_count=identity_count,
+        )
+        getter = getattr(event, "get_extra", None) if event is not None else None
+        preset = getter("_gitee_reference_labels", None) if callable(getter) else None
+        if isinstance(preset, list) and preset:
+            merged = list(labels)
+            for idx, text in enumerate(preset):
+                if idx < len(merged) and str(text or "").strip():
+                    merged[idx] = str(text).strip()
+            return merged
+        return labels
+
     async def _prepare_character_portrait(
         self, event, prompt, ids, outfits, selection, reference_targets=None
     ):
-        from .core.studio_characters import resolve_characters, targeted_reference_note
+        from .core.studio_characters import (
+            build_batch_child_portrait_contract,
+            resolve_characters,
+            targeted_reference_note,
+        )
         from .core.studio_capture import capture_context
         from .core.image_reference_bridge import validate_inputs
 
@@ -3656,10 +3687,13 @@ class GiteeAIImagePlugin(Star):
             bot_id=str(event.get_self_id()),
             life_context=life,
         )
+        targeted_note = ""
         if selection:
-            note += "\n" + targeted_reference_note(
+            targeted_note = targeted_reference_note(
                 selection.sources, reference_targets, cast, ids, len(portraits.images)
             )
+            if targeted_note:
+                note += "\n" + targeted_note
         combined = ReferenceSelection(
             portraits.images + (selection.images if selection else ()),
             portraits.sources + (selection.sources if selection else ()),
@@ -3667,18 +3701,34 @@ class GiteeAIImagePlugin(Star):
         validate_inputs(list(combined.images))
         # Freeze Bot rules in the portrait contract so batch planning cannot
         # drop them when it rewrites each shot's prompt.
+        bot_prefix_block = ""
         bot_actors = [str(actor["actor"]) for actor in cast if actor["kind"] == "bot"]
         if bot_actors:
             prefix = str(self._get_selfie_conf().get("prompt_prefix", "") or "").strip()
             if prefix:
-                note = (
+                bot_prefix_block = (
                     "Bot 自拍自定义要求 (用于人物 " + ", ".join(bot_actors) + "):"
                     "\n其中的外貌、穿搭与身份描述仅用于 Bot, 不应用到其他人物; "
                     "多人和多参考图的身份及编号以人物绑定清单为准.\n"
-                    f"{prefix}\n\n{note}"
+                    f"{prefix}"
                 )
+                note = f"{bot_prefix_block}\n\n{note}"
+        batch_contract = build_batch_child_portrait_contract(
+            cast,
+            custom_bot_prefix=bot_prefix_block,
+            targeted_note=targeted_note,
+        )
+        reference_labels = build_reference_labels(
+            combined.sources,
+            len(combined.images),
+            reference_targets=reference_targets,
+            cast=cast,
+            aliases=ids,
+        )
         event.set_extra(REFERENCE_KEY, combined)
         event.set_extra("_gitee_portrait_contract", note)
+        event.set_extra("_gitee_batch_portrait_contract", batch_contract)
+        event.set_extra("_gitee_reference_labels", reference_labels)
         event.set_extra(
             "_gitee_face_lock_cast",
             [{"reference_indices": list(c["reference_indices"])} for c in cast],
@@ -4020,9 +4070,20 @@ class GiteeAIImagePlugin(Star):
                     )
                 bytes_images = await self._image_segs_to_bytes(image_segs)
                 reference_note = ""
+                reference_labels: list[str] = []
+                has_portrait_contract = bool(
+                    event.get_extra("_gitee_portrait_contract", "")
+                    if callable(getattr(event, "get_extra", None))
+                    else ""
+                )
                 if selection:
                     bytes_images, reference_note = compose_inputs(
-                        selection, bytes_images
+                        selection,
+                        bytes_images,
+                        skip_character_notes=has_portrait_contract,
+                    )
+                    reference_labels = self._resolve_reference_labels(
+                        event, selection, len(bytes_images)
                     )
                 if not bytes_images:
                     await self._signal_llm_tool_failure(event)
@@ -4037,6 +4098,11 @@ class GiteeAIImagePlugin(Star):
                     prompt=effective_edit_prompt,
                     images=bytes_images,
                     **({"require_ordered_references": True} if selection else {}),
+                    **(
+                        {"reference_labels": reference_labels}
+                        if reference_labels
+                        else {}
+                    ),
                     backend=target_backend,
                     output_intent=output_intent,
                 )
@@ -4919,6 +4985,12 @@ class GiteeAIImagePlugin(Star):
             if isinstance(raw_task_types, list) and raw_task_types
             else ["id", "background", "style"]
         )
+        reference_labels = self._resolve_reference_labels(
+            event,
+            selection,
+            len(combined_images),
+            identity_count=len(ref_images),
+        )
         options = {
             "task_types": task_types,
             "default_output": self._get_selfie_default_output(),
@@ -4929,6 +5001,7 @@ class GiteeAIImagePlugin(Star):
             "extra_reference_count": len(extra_bytes),
             "life_context": life_context,
             "reference_note": reference_note,
+            "reference_labels": reference_labels,
         }
         task_meta = self._build_image_task_meta(
             mode="selfie_ref",
@@ -5089,10 +5162,22 @@ class GiteeAIImagePlugin(Star):
                         input_bytes = await self._image_segs_to_bytes(image_segs)
                         selection = self._context_selection(event)
                         reference_note = ""
+                        has_portrait_contract = bool(
+                            event.get_extra("_gitee_portrait_contract", "")
+                            if callable(getattr(event, "get_extra", None))
+                            else ""
+                        )
                         if selection:
                             input_bytes, reference_note = compose_inputs(
-                                selection, input_bytes
+                                selection,
+                                input_bytes,
+                                skip_character_notes=has_portrait_contract,
                             )
+                            reference_labels = self._resolve_reference_labels(
+                                event, selection, len(input_bytes)
+                            )
+                            if reference_labels:
+                                options["reference_labels"] = reference_labels
                         if not input_bytes:
                             raise RuntimeError(
                                 "No usable input image was found in the current message."
@@ -5271,6 +5356,11 @@ class GiteeAIImagePlugin(Star):
                     if job.task_meta.get("reference_sources")
                     else {}
                 ),
+                **(
+                    {"reference_labels": job.options["reference_labels"]}
+                    if job.options.get("reference_labels")
+                    else {}
+                ),
                 backend=job.backend,
                 output_intent=intent,
             )
@@ -5282,6 +5372,11 @@ class GiteeAIImagePlugin(Star):
                 **(
                     {"require_ordered_references": True}
                     if job.task_meta.get("reference_sources") or len(images) > 1
+                    else {}
+                ),
+                **(
+                    {"reference_labels": job.options["reference_labels"]}
+                    if job.options.get("reference_labels")
                     else {}
                 ),
                 backend=job.backend,
@@ -6051,6 +6146,10 @@ class GiteeAIImagePlugin(Star):
                 raise ValueError("Explicit references require edit or selfie_ref mode")
             input_bytes: list[bytes] = []
             options: dict[str, Any] = {}
+            portrait_contract = event.get_extra("_gitee_portrait_contract", "")
+            batch_portrait_contract = event.get_extra(
+                "_gitee_batch_portrait_contract", ""
+            )
             if resolved_mode == "draw":
                 draw_conf = self._get_feature("draw")
                 if not bool(draw_conf.get("enabled", True)) or not bool(
@@ -6070,8 +6169,15 @@ class GiteeAIImagePlugin(Star):
                 if selection:
                     native = await get_images_from_event(event, include_avatar=False)
                     input_bytes, reference_note = compose_inputs(
-                        selection, await self._image_segs_to_bytes(native)
+                        selection,
+                        await self._image_segs_to_bytes(native),
+                        skip_character_notes=bool(portrait_contract),
                     )
+                    reference_labels = self._resolve_reference_labels(
+                        event, selection, len(input_bytes)
+                    )
+                    if reference_labels:
+                        options["reference_labels"] = reference_labels
                     options["reference_note"] = reference_note
                     if reference_note:
                         options["planner_reference_note"] = reference_note
@@ -6108,10 +6214,13 @@ class GiteeAIImagePlugin(Star):
             if selection:
                 options["reference_sources"] = list(selection.sources)
 
-            portrait_contract = event.get_extra("_gitee_portrait_contract", "")
-            if portrait_contract:
+            child_portrait_contract = batch_portrait_contract or portrait_contract
+            if child_portrait_contract:
+                existing_note = str(options.get("reference_note") or "").strip()
                 options["reference_note"] = (
-                    str(options.get("reference_note") or "") + "\n" + portrait_contract
+                    f"{existing_note}\n{child_portrait_contract}"
+                    if existing_note
+                    else child_portrait_contract
                 )
                 face_cast = event.get_extra("_gitee_face_lock_cast", None)
                 if face_cast:
@@ -7992,8 +8101,13 @@ class GiteeAIImagePlugin(Star):
 
         user_prompt = (prompt or "").strip() or "自然真实的人像照片"
         life_context = life_context if isinstance(life_context, dict) else {}
-        outfit = str(life_context.get("outfit") or "").strip()
-        schedule = str(life_context.get("schedule") or "").strip()
+        from .core.studio_characters import (
+            _extract_relevant_schedule,
+            _trim_bot_life_outfit,
+        )
+
+        outfit = _trim_bot_life_outfit(str(life_context.get("outfit") or ""), [])
+        schedule = _extract_relevant_schedule(str(life_context.get("schedule") or ""))
         life_context_note = ""
         if outfit or schedule:
             life_context_note = (
@@ -8155,6 +8269,12 @@ class GiteeAIImagePlugin(Star):
             gitee_task_types = ["id", "background", "style"]
 
         default_output = self._get_selfie_default_output()
+        reference_labels = self._resolve_reference_labels(
+            event,
+            selection,
+            len(images),
+            identity_count=len(ref_images),
+        )
 
         image_path = await self.edit.edit(
             prompt=final_prompt,
@@ -8162,6 +8282,11 @@ class GiteeAIImagePlugin(Star):
             **(
                 {"require_ordered_references": True}
                 if selection or len(images) > 1
+                else {}
+            ),
+            **(
+                {"reference_labels": reference_labels}
+                if reference_labels
                 else {}
             ),
             backend=backend,

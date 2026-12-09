@@ -946,7 +946,13 @@ class GeminiFlow2ApiBackend:
         return await self._save_from_content(content)
 
     async def edit(
-        self, prompt: str, images: list[bytes], *, resolution: str | None = None, **_
+        self,
+        prompt: str,
+        images: list[bytes],
+        *,
+        resolution: str | None = None,
+        reference_labels: list[str] | None = None,
+        **_,
     ) -> Path:
         if not images:
             raise ValueError("至少需要一张图片")
@@ -964,7 +970,11 @@ class GeminiFlow2ApiBackend:
         user_text = self._build_user_text(prompt, resolution=resolution)
         # Reference images first, instruction text last.
         parts: list[dict[str, Any]] = []
-        for b in images:
+        for idx, b in enumerate(images):
+            if reference_labels and idx < len(reference_labels):
+                label = str(reference_labels[idx] or "").strip()
+                if label:
+                    parts.append({"type": "text", "text": label})
             mime, _ = guess_image_mime_and_ext(b)
             parts.append(
                 {
